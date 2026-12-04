@@ -1,0 +1,9 @@
+data/
+*.log
+__pycache__/
+.env
+.venv/
+
+# local tool-call logs
+receipts/
+review-receipts/
