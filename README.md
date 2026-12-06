@@ -1,7 +1,9 @@
 # Telegram Weekly Planner Bot
 
-A personal Telegram bot that manages your tasks and generates a smart weekly
-schedule based on your personal work template. Multi-user — everyone who starts
+An ADHD-friendly Telegram planner for your whole week: tasks (typed or spoken),
+fixed work hours and routines, time for your partner, family, exercise, a side
+project and down time, daily check-ins, and a weekly review where Claude suggests
+changes to your habits and schedule. Multi-user — everyone who starts
 the bot gets their own private space.
 
 ---
@@ -25,13 +27,14 @@ export BOT_TOKEN="your_token_here"
 ### 3 — Install dependencies
 
 ```bash
-pip install "python-telegram-bot[job-queue]>=22.0"
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
 ```
 
 ### 4 — Run the bot
 
 ```bash
-python3 bot.py
+.venv/bin/python bot.py
 ```
 
 ### 5 — Auto-start on boot (Linux)
@@ -60,110 +63,103 @@ task list, schedule, and config. Data is stored separately per user in the
 
 ## Onboarding
 
-New users are walked through a setup wizard on first `/start`:
-
-1. **Work days** — tap to toggle each day on/off
-2. **Start hour** — type e.g. `6` for 6:00 AM
-3. **End hour** — type e.g. `2` for 2:00 AM (active hours calculated automatically)
-4. **Work block** — type in minutes e.g. `150` for 2.5 h
-5. **Break length** — type in minutes e.g. `30`
-6. **Sleep hours** — type e.g. `4`
-
-Returning users skip onboarding and go straight to the help message.
+New users pick their work days and work hours. The bot then adds starter life
+areas (partner time, family, exercise, side project, down time) and routines
+(morning routine, wind-down) that you can change any time.
 
 ---
 
-## Commands
+## Daily use
 
-| Command | Description |
+| Command | What it does |
 |---|---|
-| `/list` | View all your tasks with priority, category, and duration |
-| `/schedule` | Generate and preview next week's plan |
-| `/setup` | View your current weekly template |
-| `/set <key> <value>` | Change a template setting (see below) |
-| `/priority <number> <level>` | Change task priority — `high`, `medium`, `low` |
-| `/duration <number> <minutes>` | Change task duration in minutes |
-| `/category <number> <type>` | Change task category (see below) |
-| `/done <number>` | Mark a task as complete |
-| `/delete <number>` | Remove a task |
-| `/clear` | Remove all completed tasks |
+| send text or a 🎙️ voice note | Adds tasks (a voice note can hold several) |
+| `/today` | Today's plan. Tap a block to mark ✅ done · 🌓 partly · ❌ skipped |
+| `/now` | What to do right now, and what's next |
+| `/briefs on` | Morning, afternoon and evening check-ins, each with a short note from Claude |
 
-**Adding tasks:** just send any message — the bot will ask for priority,
-duration, and category via inline buttons.
+The **morning brief** shows the day and one tiny first step. The **afternoon
+brief** shows what's left and lets you tick things off. The **evening brief**
+asks how each block went and previews tomorrow.
 
----
+## Weekly use
 
-## Task fields
+| Command | What it does |
+|---|---|
+| `/plan` | Plans the next 7 days from now. `/plan next` plans next Monday–Sunday |
+| `/review` | Rate each area and routine (worked / partly / didn't), add a text or voice reflection, and Claude suggests 3–5 changes. Suggestions that change a setting get an **Apply** button |
+| `/coach <question>` | Ask Claude about your habits, routines or schedule; it sees your plan and recent progress |
 
-### Priority
-| Level | Emoji | Meaning |
+Automatic: the review prompt arrives on Sunday at 18:00 (if briefs are on), and
+next week's plan arrives on Sunday at 20:00.
+
+## How the week is planned
+
+1. **Fixed blocks** come first: work hours, routines, and one-off `/event`s.
+2. **Life areas** get their weekly hours as blocks in their preferred part of
+   the day (morning / afternoon / evening / weekend / any). There are at most
+   2 blocks of one area per day.
+3. **Personal tasks** 🏠 get their own slot after work or at the weekend.
+   **Side-project tasks** 🛠 are attached to side-project blocks.
+4. **Work tasks** (deep, review, planning, calls, admin) are not given exact
+   times. Each work day gets a short work list (filled to 70% of work hours),
+   and you pick from it as you go.
+
+A buffer (10 min by default) is kept after every block for transitions.
+Re-planning in the middle of a day keeps whatever you've already marked.
+
+## Settings
+
+| Command | Example |
+|---|---|
+| `/fixed` | `/fixed add weekdays 08:30 16:30 Work` · `/fixed add mon,wed 19:00 20:00 Football` · `/fixed del 2` |
+| `/areas`, `/area` | `/area exercise hours 4` · `/area side block 60` · `/area partner when evening` · `/area add reading 2 📚 Reading` |
+| `/briefs` | `/briefs morning 07:15` · `/briefs review sun 18:00` · `/briefs off` |
+| `/set` | `/set day_start 07:00` · `/set day_end 23:00` · `/set buffer 10` |
+| `/setup` | Shows all of the above |
+
+## Task commands
+
+`/list` · `/done <n>` · `/delete <n>` · `/clear` · `/priority <n> high|medium|low` ·
+`/duration <n> <min>` · `/category <n> deep|review|planning|calls|admin|personal|side` ·
+`/deadline <n> YYYY-MM-DD` · `/depends <n> <other>` · `/event <day> HH:MM HH:MM <title>` ·
+`/events` · `/delevent <n>` · `/endweek`
+
+## Claude
+
+Coaching uses `claude-opus-5-5` through the `anthropic` SDK, with server-side
+refusal fallback turned on. Credentials: run `ant auth login`, or set
+`ANTHROPIC_API_KEY` in the service's environment file. If Claude can't be
+reached, briefs and reviews still go out, without the coaching part.
+
+## Configuration
+
+| Env var | Default | Meaning |
 |---|---|---|
-| `high` | 🔴 | Scheduled first — highest energy blocks |
-| `medium` | 🟡 | Default |
-| `low` | 🟢 | Scheduled last |
-
-### Category
-| Category | Emoji | Cognitive weight |
-|---|---|---|
-| `deep` | 💼 | Heavy — deep focused work |
-| `review` | 📋 | Heavy — reading, reviewing, feedback |
-| `planning` | 🗂️ | Medium — planning, organising |
-| `calls` | 📞 | Light — meetings, calls |
-| `admin` | 📧 | Light — emails, quick responses |
-
-### Duration
-Set in minutes via inline button (30 / 60 / 120 / 180) or any value with:
-```
-/duration 2 45
-```
-
----
-
-## Schedule logic
-
-Tasks are distributed across your configured work days, then ordered within
-each day using smart scheduling:
-
-1. **Priority sort** — high priority tasks land on the first work day
-2. **Category batching** — same-category tasks grouped into the same block
-   (all emails together, all deep work together)
-3. **Cognitive flow** — pattern: 2 heavy blocks → 1 light block → repeat,
-   so focus and recovery alternate naturally through the day
-4. **Full 24 h view** — work blocks 💼 + breaks ☕ + sleep 😴
-
-If the schedule is too long for one message (many days / short blocks),
-it is automatically split into one message per day.
-
-Every **Sunday at 8 PM** the schedule is sent automatically to every
-registered user based on their own template.
-
----
-
-## Template settings
-
-View with `/setup`. Change any setting with `/set`:
-
-| Key | Description | Example |
-|---|---|---|
-| `days` | Work days (comma-separated) | `/set days tue,wed,thu` |
-| `work_start` | Start hour (0–23) | `/set work_start 6` |
-| `active` | Active hours per day (work + breaks) | `/set active 20` |
-| `block` | Work block length in minutes | `/set block 150` |
-| `break` | Break length in minutes | `/set break 30` |
-| `sleep` | Sleep hours appended after active window | `/set sleep 4` |
-
----
+| `BOT_TOKEN` | — | Telegram bot token (required) |
+| `PLANNER_TZ` | `Europe/London` | Timezone for briefs and weekly jobs |
+| `AI_USERS` | — | Comma-separated Telegram user IDs allowed to use Claude (briefs' notes, review, /coach). Nobody else can run up your bill |
+| `AI_DAILY_LIMIT` | `25` | Max Claude calls per user per day |
+| `MAX_VOICE_SECONDS` | `180` | Longer voice notes are refused (no transcription) |
+| `WHISPER_MODEL` | `small` | Voice transcription model (`base` is faster, `medium` more accurate) |
 
 ## Data storage
 
-All user data lives in the `data/` folder:
-
 ```
 data/
-  users.json               ← list of all registered user IDs
-  tasks_<user_id>.json     ← task list per user
-  schedule_<user_id>.json  ← last generated schedule per user
-  config_<user_id>.json    ← personal template per user
+  users.json             ← registered user IDs
+  config_<id>.json       ← settings (life areas, fixed blocks, briefs under "life")
+  tasks_<id>.json        ← tasks
+  days_<id>.json         ← planned days with ✅/🌓/❌ status (last 70 days)
+  reviews_<id>.json      ← weekly reviews and Claude's suggestions
+  events_<id>.json       ← one-off events
+  schedule_<id>.json     ← last plan's metadata (start, what didn't fit)
+```
+
+## Tests
+
+```bash
+.venv/bin/python -m pytest -q
 ```
 
 ---

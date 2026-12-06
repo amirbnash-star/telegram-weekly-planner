@@ -1,0 +1,114 @@
+"""Voice notes → task titles: local Whisper transcription + simple task splitting."""
+
+import os
+import re
+import threading
+
+WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "small")
+
+_model = None
+_model_lock = threading.Lock()
+
+
+def _get_model():
+    global _model
+    with _model_lock:
+        if _model is None:
+            from faster_whisper import WhisperModel  # heavy import, load on first use
+            _model = WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8")
+        return _model
+
+
+SAMPLE_RATE = 16000
+
+
+# What Telegram voice notes and normal audio files use; anything else is refused.
+ALLOWED_CODECS  = {"opus", "vorbis", "mp3", "mp3float", "aac", "flac", "pcm_s16le"}
+MIN_RATE, MAX_RATE = 8000, 48000
+MAX_CHANNELS    = 2
+MAX_FRAME_SECONDS = 1.0   # real codecs use frames of ~20–120 ms
+
+
+class AudioRejected(ValueError):
+    pass
+
+
+def load_audio(path, max_seconds):
+    """Decode at most max_seconds of audio to 16 kHz mono float32.
+
+    Checks the codec, sample rate and channels first, and every frame's size
+    before resampling it, so a crafted file can't make us decode or hold more
+    than the limit.
+    """
+    import av
+    import numpy as np
+
+    limit = int(max_seconds * SAMPLE_RATE)
+    chunks, total = [], 0
+    with av.open(path, metadata_errors="ignore") as container:
+        if not container.streams.audio:
+            raise AudioRejected("no audio stream")
+        stream = container.streams.audio[0]
+        ctx = stream.codec_context
+        if ctx.name not in ALLOWED_CODECS:
+            raise AudioRejected(f"codec {ctx.name}")
+        if not (MIN_RATE <= (ctx.sample_rate or 0) <= MAX_RATE) or not (1 <= (ctx.channels or 0) <= MAX_CHANNELS):
+            raise AudioRejected("unexpected sample rate or channels")
+        resampler = av.AudioResampler(format="s16", layout="mono", rate=SAMPLE_RATE)
+        for frame in container.decode(stream):
+            rate = frame.sample_rate or 0
+            if not (MIN_RATE <= rate <= MAX_RATE) or frame.samples > rate * MAX_FRAME_SECONDS:
+                raise AudioRejected("unexpected frame")
+            for out in resampler.resample(frame):
+                arr = out.to_ndarray().reshape(-1)[: limit - total]
+                chunks.append(arr)
+                total += arr.size
+                if total >= limit:
+                    break
+            if total >= limit:
+                break
+    if not chunks:
+        return np.zeros(0, dtype=np.float32)
+    return np.concatenate(chunks).astype(np.float32) / 32768.0
+
+
+def transcribe(path, max_seconds=180):
+    """Blocking: transcript of the first max_seconds of an audio file (Telegram .oga works directly)."""
+    audio = load_audio(path, max_seconds)
+    if audio.size == 0:
+        return ""
+    segments, _info = _get_model().transcribe(audio, beam_size=5, vad_filter=True)
+    return " ".join(s.text.strip() for s in segments).strip()
+
+
+# Separators between tasks: sentence ends, commas/semicolons, and joining words.
+_SPLIT_RE = re.compile(
+    r"[.!?;,\n]+|\b(?:and then|and also|and|then|also|plus)\b",
+    re.IGNORECASE,
+)
+
+# Filler at the start of a piece that isn't part of the task itself.
+_LEAD_RE = re.compile(
+    r"^(?:(?:ok(?:ay)?|so|um+|uh+|er+|right|well|oh)\b[\s,]*)*"
+    r"(?:(?:i|we)\s+(?:need|have|want|got|must|should)\s+(?:to\s+)?"
+    r"|(?:i|we)\s+(?:must|should)\s+"
+    r"|(?:i'?ve|we'?ve)\s+got\s+to\s+"
+    r"|(?:please\s+)?(?:remind me|remember)\s+to\s+"
+    r"|(?:don'?t forget|need)\s+to\s+"
+    r"|(?:add|new task)[:\s]+)?",
+    re.IGNORECASE,
+)
+
+_FILLER_ONLY = re.compile(r"^(?:um+|uh+|er+|ok(?:ay)?|so|right|well|oh)?$", re.IGNORECASE)
+
+
+def split_tasks(text):
+    """Split a spoken transcript into short task titles."""
+    tasks = []
+    for piece in _SPLIT_RE.split(text):
+        piece = piece.strip(" \t-–—:\"'")
+        piece = _LEAD_RE.sub("", piece).strip(" \t-–—:,")
+        if not piece or _FILLER_ONLY.match(piece):
+            continue
+        tasks.append(piece[0].upper() + piece[1:])
+    return tasks
