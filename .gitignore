@@ -7,3 +7,4 @@ __pycache__/
 # local tool-call logs
 receipts/
 review-receipts/
+.pytest_cache/

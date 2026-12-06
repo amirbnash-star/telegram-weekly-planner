@@ -1,0 +1,220 @@
+"""In-app FAQ: one topic per page, opened from a button menu (/faq or /help)."""
+
+# (key, button label, page text in Telegram HTML). Keep each page under ~3500 chars.
+TOPICS = [
+    ("tasks", "➕ Adding tasks", """<b>➕ Adding tasks</b>
+
+<b>Type it:</b> send any message, e.g. <code>Call the dentist</code>
+<b>Say it:</b> hold 🎙️ and talk. One note can hold several tasks:
+“call the bank, email the landlord and then finish the report” → 3 tasks.
+You'll see what I heard and can tap <b>Add all</b>, <b>Keep as one task</b> or <b>Cancel</b>.
+
+Then 3 quick taps for each task:
+1. <b>Priority</b> 🔴 high · 🟡 medium · 🟢 low
+2. <b>Duration</b> 30 min · 1h · 2h · 3h+
+3. <b>Type</b> — this decides <i>where</i> it goes in your week:
+   💼 Deep · 📋 Review · 🗂️ Planning · 📞 Calls · 📧 Admin → your <b>work list</b> during work hours
+   🏠 Personal → its own slot after work or at the weekend
+   🛠 Side project → attached to your side-project time
+
+<b>Also:</b> <code>/add Buy milk</code> works the same as typing.
+Tip: start voice notes with the action — “call…”, “book…”, “finish…”.
+Finished tasks? Say <i>“done 2 and 5”</i> — see <b>✏️ Change / remove tasks</b>."""),
+
+    ("edit", "✏️ Change / remove tasks", """<b>✏️ Changing and removing tasks</b>
+
+First send /list — every task has a <b>number</b>. Use that number below.
+
+<b>Finish:</b> 🎙️ say <i>“done 2 and 5”</i>, <i>“I finished three and seven”</i> or <i>“tick off 4”</i>
+  — or type the same, or <code>/done 2 5</code>, or tick it in /today.
+  You'll see the task names to confirm. Finished tasks move to <b>✅ Completed</b> in /list and come off your schedule.
+<b>Delete:</b> <code>/delete 3</code>
+<b>Clear all finished:</b> /clear
+<b>Rename:</b> delete it and add it again
+
+<b>Change details</b>
+<code>/priority 3 high</code>  — high · medium · low
+<code>/duration 3 45</code>  — minutes
+<code>/category 3 personal</code>  — deep · review · planning · calls · admin · personal · side
+<code>/deadline 3 2026-12-20</code>  — or <code>/deadline 3 clear</code>
+<code>/depends 4 3</code>  — do task 4 only after task 3
+<code>/undepends 4 3</code>  — remove that link
+
+<b>One-off appointments</b> (blocked out of your plan)
+<code>/event fri 14:00 15:00 Doctor</code>  — day name or <code>2026-12-20</code>
+/events — list them · <code>/delevent 2</code> — remove #2
+
+After changing things, send /plan to rebuild the week."""),
+
+    ("day", "☀️ Your day", """<b>☀️ Your day</b>
+
+/today — today's plan. <b>Tap a block</b> to cycle:
+⬜ → ✅ done → 🌓 partly → ❌ skipped → ⬜
+Work-list tasks under 💼 Work tick off the task itself.
+
+/now — what to do <b>right now</b> and what's next (and when).
+During work hours it suggests 3 tasks from today's work list.
+
+<b>Why marking matters:</b> your ✅/🌓/❌ marks feed the weekly review, so Claude can spot patterns (e.g. “exercise after work gets skipped every time”).
+
+Missed a block? No guilt — mark it ❌ and move on. If the day fell apart, send /plan: it re-plans from <i>now</i> and keeps what you already marked."""),
+
+    ("briefs", "🔔 Daily briefs", """<b>🔔 Daily briefs</b>
+
+Three check-ins a day, each ending with a short note from Claude:
+☀️ <b>Morning</b> — today's plan + one tiny first step
+🌤 <b>Afternoon</b> — what's left + tap what's done so far
+🌙 <b>Evening</b> — mark how each block went + tomorrow's preview
+
+<b>Turn on / off</b>
+<code>/briefs on</code> · <code>/briefs off</code>
+
+<b>Change the times</b>
+<code>/briefs morning 07:15</code>
+<code>/briefs afternoon 13:30</code>
+<code>/briefs evening 21:00</code>
+
+<b>Change when the weekly review arrives</b>
+<code>/briefs review sun 18:00</code>
+
+Send /briefs on its own to see your current times."""),
+
+    ("week", "🗓️ Planning the week", """<b>🗓️ Planning the week</b>
+
+/plan — plans the next 7 days from now
+<code>/plan next</code> — plans next Monday → Sunday
+Every <b>Sunday at 20:00</b> next week's plan arrives automatically.
+
+<b>How the plan is built</b>
+1. 📌 <b>Fixed blocks</b> first: work hours, routines, /event appointments
+2. 🎯 <b>Life areas</b> get their weekly hours, in their preferred time of day (max 2 blocks of one area per day)
+3. 🏠 Personal tasks get a slot; 🛠 side-project tasks ride on side-project time
+4. 💼 Work tasks go on each work day's <b>work list</b> (filled to ~70% of work hours) — no exact times, you pick on demand
+
+A <b>buffer</b> (10 min) is kept after every block for switching.
+
+<b>“Didn't fit” warning?</b> Lower some /areas hours, shorten tasks, or free up time in /fixed.
+Re-run /plan any time — it keeps what you already ticked today."""),
+
+    ("areas", "🎯 Life areas", """<b>🎯 Life areas</b> (weekly time targets)
+
+Defaults: ❤️ partner time <code>partner</code> · 👨‍👩‍👧 family <code>family</code> · 🏃 exercise <code>exercise</code> · 🛠 side project <code>side</code> · 🛋 down time <code>downtime</code>
+/areas — see yours. The word in <code>code</code> is the area's <b>key</b>.
+
+<b>Change an area</b>
+<code>/area exercise hours 4</code>  — hours per week
+<code>/area side block 60</code>  — minutes per session (15–240)
+<code>/area partner when evening</code>  — morning · afternoon · evening · weekend · any
+
+<b>Add an area</b>
+<code>/area add reading 2 📚 Reading</code>
+= key, hours/week, emoji, name. New areas start as 60-min blocks, any time — change with the commands above.
+
+<b>Remove an area</b>
+<code>/area del reading</code>
+To pause one without deleting: <code>/area reading hours 0</code>
+
+Time windows: morning before 12:00 · afternoon 12–18 · evening after 18:00 · weekend Sat/Sun 10–20 · any = whenever free.
+Then send /plan."""),
+
+    ("fixed", "📌 Work hours & routines", """<b>📌 Work hours &amp; routines</b> (fixed blocks)
+
+Fixed blocks happen at the same time every week; everything else is planned around them.
+/fixed — see the list with <b>numbers</b>.
+
+<b>Add</b>
+<code>/fixed add weekdays 08:30 16:30 Work</code>
+<code>/fixed add mon,wed 19:00 20:00 Football</code>
+<code>/fixed add daily 07:00 07:30 Morning routine</code>
+Days: <code>daily</code> · <code>weekdays</code> · <code>weekend</code> · <code>mon-fri</code> · <code>tue,thu</code>
+A block whose name starts with “Work” becomes your work hours (where the work list goes).
+
+<b>Remove</b>
+<code>/fixed del 2</code>
+
+<b>Change</b> (e.g. new work hours)
+remove it, then add it again:
+<code>/fixed del 2</code>
+<code>/fixed add weekdays 09:00 17:00 Work</code>
+
+Different hours on Fridays? Add two blocks: <code>mon-thu</code> and <code>fri</code>.
+Then send /plan."""),
+
+    ("review", "🧭 Weekly review & Claude", """<b>🧭 Weekly review &amp; Claude</b>
+
+/review — or it arrives Sunday 18:00 when briefs are on.
+1. For each area and routine tap ✅ worked · 🌓 partly · ❌ didn't (numbers = blocks done/planned)
+2. Tap <b>Next</b>, then send a text <b>or voice note</b> on what got in the way — or Skip
+3. Claude looks at your marks, ratings, notes and past reviews and sends a summary, wins and 3–5 suggestions
+4. Suggestions that change a setting have an <b>Apply</b> button (e.g. “Exercise → morning”). Tap to apply, then <b>📅 Plan next week</b>
+
+<b>Ask Claude anything</b>
+<code>/coach I keep skipping exercise, what should I change?</code>
+<code>/coach how do I stop doom-scrolling at night?</code>
+Claude sees your plan, settings, recent progress and last review.
+
+Undo an applied suggestion by changing it back with /area.
+/endweek — the older tick-off list for tasks (marks them done, shows what carries over)."""),
+
+    ("settings", "⚙️ Settings", """<b>⚙️ Settings</b>
+
+/setup — everything on one screen.
+
+<b>Your day</b>
+<code>/set day_start 07:00</code> — nothing is planned before this
+<code>/set day_end 23:00</code> — nothing is planned after this
+<code>/set buffer 10</code> — minutes kept free after each block (0–60)
+
+<b>Elsewhere</b>
+Work hours &amp; routines → /fixed
+Life areas &amp; targets → /areas
+Brief times, review day → /briefs
+
+<b>Starting over with work hours?</b> Use /fixed (delete Work, add it again).
+All changes apply the next time you /plan."""),
+
+    ("trouble", "🛟 Troubleshooting", """<b>🛟 Troubleshooting</b>
+
+<b>Voice note not understood?</b> Speak a bit slower, start with the action, or type it. Long notes take a few seconds.
+<b>Tasks missing from the plan?</b> Check the “Didn't fit” list after /plan. Work tasks are on the work list under 💼 Work, not as time blocks.
+<b>Plan looks too full?</b> Lower /areas hours, raise <code>/set buffer</code>, or remove a /fixed block. Empty space is good for ADHD.
+<b>No coaching note in briefs?</b> Claude couldn't be reached, or the daily limit (25 Claude replies) is used up. The brief still came.
+<b>Voice note refused?</b> Max 3 minutes per note — split long ones.
+<b>Buttons say “expired”?</b> Send the command again (e.g. /review).
+<b>Briefs not arriving?</b> <code>/briefs on</code>, and check the times with /briefs.
+
+Commands menu: tap the <b>/</b> or ☰ Menu button next to the message box.
+This FAQ: /faq or /help any time."""),
+]
+
+_BY_KEY = {k: (label, text) for k, label, text in TOPICS}
+
+INTRO = ("❓ <b>FAQ — how to use, add, change and remove things</b>\n\n"
+         "Pick a topic. Every page shows the exact commands to copy.")
+
+
+def menu_rows(button_cls):
+    rows, row = [], []
+    for k, label, _ in TOPICS:
+        row.append(button_cls(label, callback_data=f"faq:{k}"))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    return rows
+
+
+def page(key):
+    return _BY_KEY.get(key, (None, None))[1]
+
+
+def find(word):
+    """Map a word after /faq (e.g. 'areas', 'voice') to a topic key."""
+    word = word.lower()
+    aliases = {"voice": "tasks", "add": "tasks", "remove": "edit", "delete": "edit", "change": "edit",
+               "today": "day", "now": "day", "plan": "week", "work": "fixed", "routine": "fixed",
+               "routines": "fixed", "claude": "review", "coach": "review", "set": "settings", "help": "trouble"}
+    if word in _BY_KEY:
+        return word
+    return aliases.get(word)
