@@ -6,13 +6,19 @@ Telegram Weekly Planner Bot — Multi-user
 - Every Sunday at 8 PM each registered user gets their own suggested schedule
 """
 
-import heapq
+import asyncio
+import html
 import json
 import os
 import tempfile
 import logging
 from collections import defaultdict
-from datetime import datetime, timedelta, time as dtime
+from datetime import date, datetime, timedelta, time as dtime
+from zoneinfo import ZoneInfo
+import coach
+import faq
+import life
+import voice
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
     Application, CommandHandler, MessageHandler,
@@ -42,6 +48,8 @@ CATEGORIES = {
     "planning": {"emoji": "🗂️", "label": "Planning",    "weight": 2},
     "calls":    {"emoji": "📞", "label": "Calls",       "weight": 1},
     "admin":    {"emoji": "📧", "label": "Admin/Email", "weight": 1},
+    "personal": {"emoji": "🏠", "label": "Personal",    "weight": 1},
+    "side":     {"emoji": "🛠", "label": "Side project", "weight": 2},
 }
 
 DAY_NAMES = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
@@ -51,6 +59,14 @@ DAY_MAP   = {
     "fri": 4, "friday": 4, "sat": 5, "saturday": 5,
     "sun": 6, "sunday": 6,
 }
+# Abuse limits: anyone with the bot link can message it.
+MAX_VOICE_SECONDS = int(os.environ.get("MAX_VOICE_SECONDS", "180"))
+MAX_VOICE_BYTES   = 2 * 1024 * 1024     # 3 min of Telegram voice is ~0.7 MB
+VOICE_PER_HOUR    = 20                  # voice notes per user per hour
+# Claude costs money: only these Telegram user IDs get it, up to a daily number of calls.
+AI_USERS       = {int(x) for x in os.environ.get("AI_USERS", "").replace(" ", "").split(",") if x}
+AI_DAILY_LIMIT = int(os.environ.get("AI_DAILY_LIMIT", "25"))
+MAX_QUESTION_CHARS = 500
 # ──────────────────────────────────────────────────────────────────────────────
 
 logging.basicConfig(
@@ -58,6 +74,8 @@ logging.basicConfig(
     level=logging.INFO,
 )
 logger = logging.getLogger(__name__)
+# httpx logs every request URL at INFO, and Telegram URLs contain the bot token
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 
 # ─── PERSISTENCE ──────────────────────────────────────────────────────────────
@@ -146,65 +164,6 @@ def parse_event_date(s):
     return datetime.strptime(s, "%Y-%m-%d").date()
 
 
-def free_windows(day_date, work_start_dt, work_end_dt, day_events):
-    """Return (start, end) datetime pairs not blocked by events, within the work window."""
-    anchors = []
-    for ev in day_events:
-        ev_s = datetime.combine(day_date, dtime(*map(int, ev["start"].split(":"))))
-        ev_e = datetime.combine(day_date, dtime(*map(int, ev["end"].split(":"))))
-        if ev_e > work_start_dt and ev_s < work_end_dt:
-            anchors.append((max(ev_s, work_start_dt), min(ev_e, work_end_dt)))
-    anchors.sort()
-    windows, cursor = [], work_start_dt
-    for ev_s, ev_e in anchors:
-        if ev_s > cursor:
-            windows.append((cursor, ev_s))
-        cursor = max(cursor, ev_e)
-    if cursor < work_end_dt:
-        windows.append((cursor, work_end_dt))
-    return windows
-
-
-def fill_window(win_start, win_end, block_min, break_min, queue):
-    """Fill a time window with work+break blocks, consuming tasks from queue in-place."""
-    blocks    = []
-    current   = win_start
-    remaining = int((win_end - win_start).total_seconds() // 60)
-    while remaining > 0:
-        work_dur  = min(block_min, remaining)
-        block_end = current + timedelta(minutes=work_dur)
-        labels, time_left, i = [], work_dur, 0
-        while time_left > 0 and i < len(queue):
-            item     = queue[i]
-            consumed = min(item["left"], time_left)
-            label    = item["task"]["title"]
-            if label not in labels:
-                labels.append(label)
-            item["left"] -= consumed
-            time_left    -= consumed
-            if item["left"] <= 0:
-                queue.pop(i)
-            else:
-                i += 1
-        blocks.append({
-            "type": "work", "start": current.strftime("%H:%M"),
-            "end": block_end.strftime("%H:%M"),
-            "tasks": labels or ["Free block"],
-        })
-        current   = block_end
-        remaining -= work_dur
-        if remaining > 0:
-            actual_break = min(break_min, remaining)
-            break_end    = current + timedelta(minutes=actual_break)
-            blocks.append({
-                "type": "break", "start": current.strftime("%H:%M"),
-                "end": break_end.strftime("%H:%M"), "tasks": [],
-            })
-            current   = break_end
-            remaining -= actual_break
-    return blocks
-
-
 def urgency_score(task):
     """0 = overdue, 1 = ≤3 days, 2 = ≤7 days, 3 = ≤14 days, 4 = future, 10 = no deadline."""
     dl = task.get("deadline")
@@ -227,191 +186,7 @@ def urgency_score(task):
     return 4
 
 
-def topo_sort_tasks(tasks):
-    """Topological sort respecting depends_on, with urgency+priority as tie-breaker."""
-    id_to_task = {t["id"]: t for t in tasks}
-    task_ids   = set(id_to_task)
-    in_degree  = {t["id"]: 0 for t in tasks}
-    adj        = defaultdict(list)
-    for t in tasks:
-        for dep_id in t.get("depends_on", []):
-            if dep_id in task_ids:
-                in_degree[t["id"]] += 1
-                adj[dep_id].append(t["id"])
-
-    heap = [
-        (urgency_score(t), PRIORITY_ORDER.get(t.get("priority", "medium"), 1), t["id"])
-        for t in tasks if in_degree[t["id"]] == 0
-    ]
-    heapq.heapify(heap)
-
-    result = []
-    while heap:
-        _, _, tid = heapq.heappop(heap)
-        task = id_to_task[tid]
-        result.append(task)
-        for dep_id in adj[tid]:
-            in_degree[dep_id] -= 1
-            if in_degree[dep_id] == 0:
-                t2 = id_to_task[dep_id]
-                heapq.heappush(heap, (
-                    urgency_score(t2),
-                    PRIORITY_ORDER.get(t2.get("priority", "medium"), 1),
-                    dep_id,
-                ))
-
-    seen = {t["id"] for t in result}
-    result.extend(t for t in tasks if t["id"] not in seen)
-    return result
-
-
-def smart_order(tasks):
-    """
-    Group tasks by category, then interleave: 2 heavy blocks → 1 light block → repeat.
-    Within each category: high priority first, then longest first.
-    """
-    groups = defaultdict(list)
-    for t in tasks:
-        groups[t.get("category", "deep")].append(t)
-    for cat in groups:
-        groups[cat].sort(key=lambda t: (
-            PRIORITY_ORDER.get(t.get("priority", "medium"), 1),
-            -t.get("duration_minutes", 90),
-        ))
-    heavy = sorted(
-        [(c, ts) for c, ts in groups.items() if CATEGORIES.get(c, {}).get("weight", 2) >= 2],
-        key=lambda x: -CATEGORIES.get(x[0], {}).get("weight", 2),
-    )
-    light = [(c, ts) for c, ts in groups.items() if CATEGORIES.get(c, {}).get("weight", 2) < 2]
-
-    ordered, hi, li, streak = [], 0, 0, 0
-    while hi < len(heavy) or li < len(light):
-        if hi < len(heavy) and streak < 2:
-            ordered.extend(heavy[hi][1]); hi += 1; streak += 1
-        elif li < len(light):
-            ordered.extend(light[li][1]); li += 1; streak = 0
-        else:
-            ordered.extend(heavy[hi][1]); hi += 1
-    return ordered
-
-
-# ─── SCHEDULE GENERATOR ───────────────────────────────────────────────────────
-
-def generate_weekly_schedule(user_id):
-    cfg     = load_config(user_id)
-    tasks   = load_tasks(user_id)
-    events  = load_events(user_id)
-    pending = [t for t in tasks if not t.get("done")]
-
-    today          = datetime.now().date()
-    days_to_monday = (7 - today.weekday()) % 7 or 7
-    next_monday    = today + timedelta(days=days_to_monday)
-
-    day_nums  = sorted(cfg.get("work_day_nums", [1, 2, 3]))
-    work_days = [(DAY_NAMES[d], next_monday + timedelta(days=d)) for d in day_nums]
-
-    active_min = cfg["active_hours"] * 60
-    block_min  = cfg["work_block_minutes"]
-    break_min  = cfg["break_minutes"]
-    sleep_h    = cfg["sleep_hours"]
-
-    num_days  = len(work_days)
-    day_tasks = [[] for _ in range(num_days)]
-
-    # Seed each day's total with event time so the task distributor avoids over-filling
-    day_totals = []
-    for _, day_date in work_days:
-        ws = datetime.combine(day_date, dtime(cfg["work_start_hour"], 0))
-        we = ws + timedelta(minutes=active_min)
-        ev_mins = 0
-        for ev in events:
-            if ev["date"] != day_date.strftime("%Y-%m-%d"):
-                continue
-            ev_s = datetime.combine(day_date, dtime(*map(int, ev["start"].split(":"))))
-            ev_e = datetime.combine(day_date, dtime(*map(int, ev["end"].split(":"))))
-            ev_mins += max(0, int((min(ev_e, we) - max(ev_s, ws)).total_seconds() // 60))
-        day_totals.append(ev_mins)
-
-    pending  = topo_sort_tasks(pending)
-    day_cats = [defaultdict(int) for _ in range(num_days)]
-    for task in pending:
-        dur  = task.get("duration_minutes", 90)
-        cat  = task.get("category", "deep")
-        best = min(range(num_days), key=lambda i: (day_totals[i], day_cats[i][cat]))
-        day_tasks[best].append(task)
-        day_totals[best] += dur
-        day_cats[best][cat] += 1
-
-    schedule       = {}
-    overflow_mins  = 0
-    overflow_tasks = []
-
-    for (day_name, day_date), tasks_today in zip(work_days, day_tasks):
-        date_str   = day_date.strftime("%Y-%m-%d")
-        day_events = sorted([e for e in events if e["date"] == date_str], key=lambda e: e["start"])
-
-        work_start_dt = datetime.combine(day_date, dtime(cfg["work_start_hour"], 0))
-        work_end_dt   = work_start_dt + timedelta(minutes=active_min)
-
-        queue  = [{"task": t, "left": t.get("duration_minutes", 90)} for t in smart_order(tasks_today)]
-        blocks = []
-
-        for win_start, win_end in free_windows(day_date, work_start_dt, work_end_dt, day_events):
-            blocks.extend(fill_window(win_start, win_end, block_min, break_min, queue))
-
-        for ev in day_events:
-            blocks.append({
-                "type": "event", "start": ev["start"], "end": ev["end"], "title": ev["title"],
-            })
-
-        blocks.sort(key=lambda b: b["start"])
-
-        for item in queue:
-            overflow_mins += item["left"]
-            if item["task"]["title"] not in overflow_tasks:
-                overflow_tasks.append(item["task"]["title"])
-
-        sleep_end = work_end_dt + timedelta(hours=sleep_h)
-        blocks.append({
-            "type": "sleep", "start": work_end_dt.strftime("%H:%M"),
-            "end": sleep_end.strftime("%H:%M"),
-        })
-        schedule[day_name] = {"date": date_str, "blocks": blocks}
-
-    schedule["_overflow"] = {"tasks": overflow_tasks, "minutes": overflow_mins}
-    return schedule
-
-
-def _fmt_block(b):
-    if b["type"] == "work":
-        return f"`{b['start']}–{b['end']}`  {' · '.join(b['tasks'])}"
-    if b["type"] == "event":
-        return f"📌 `{b['start']}–{b['end']}`  {b['title']}"
-    return None
-
-
-def format_schedule(schedule, user_id):
-    lines = ["📅 *Next Week*\n"]
-    for day, data in schedule.items():
-        if day.startswith("_"):
-            continue
-        date_obj = datetime.strptime(data["date"], "%Y-%m-%d")
-        lines.append(f"*{date_obj.strftime('%a  %-d %b')}*")
-        for b in data["blocks"]:
-            line = _fmt_block(b)
-            if line:
-                lines.append(line)
-        lines.append("")
-    return "\n".join(lines).rstrip()
-
-
 # ─── KEYBOARDS ────────────────────────────────────────────────────────────────
-
-def confirm_keyboard():
-    return InlineKeyboardMarkup([[
-        InlineKeyboardButton("✅ Confirm Schedule",  callback_data="confirm"),
-        InlineKeyboardButton("✏️ Edit Tasks First", callback_data="edit"),
-    ]])
 
 def review_keyboard(pending, done_ids):
     rows = []
@@ -453,6 +228,10 @@ def category_keyboard(task_id):
             InlineKeyboardButton("📞 Calls",       callback_data=f"cat:{task_id}:calls"),
             InlineKeyboardButton("📧 Admin/Email", callback_data=f"cat:{task_id}:admin"),
         ],
+        [
+            InlineKeyboardButton("🏠 Personal",     callback_data=f"cat:{task_id}:personal"),
+            InlineKeyboardButton("🛠 Side project", callback_data=f"cat:{task_id}:side"),
+        ],
     ])
 
 
@@ -471,8 +250,8 @@ def ob_days_keyboard(selected):
         [InlineKeyboardButton("Confirm days →", callback_data="ob_day_done")]])
 
 OB_QUESTIONS = {
-    "start_hour":  "⏰ What hour does your day start?\n_Type a number 0–23, e.g. `6` for 6:00 AM_",
-    "end_hour":    "🌙 What hour does your day end?\n_Type a number 0–23, e.g. `2` for 2:00 AM next day_",
+    "start_hour":  "⏰ What hour does work start?\n_Type a number 0–23, e.g. `9` for 9:00 AM_",
+    "end_hour":    "🏁 What hour does work end?\n_Type a number 0–23, e.g. `17` for 5:00 PM_",
     "block_mins":  "📦 How long should each work block be?\n_Type in minutes, e.g. `150` for 2.5 h_",
     "break_mins":  "☕ How long should breaks be between blocks?\n_Type in minutes, e.g. `30`_",
     "sleep_hours": "😴 How many hours of sleep do you need?\n_Type a number, e.g. `4`_",
@@ -482,119 +261,91 @@ OB_QUESTIONS = {
 # ─── HANDLERS ─────────────────────────────────────────────────────────────────
 
 HELP_TEXT = (
-    "👋 *Weekly Planner Bot*\n\n"
-    "Just *send any message* to add a task — I'll ask for priority, duration, and type after.\n\n"
-    "Commands:\n"
-    "/list — View all tasks (with deadlines & blocked status)\n"
-    "/priority `<number> <level>` — Change task priority\n"
-    "/duration `<number> <minutes>` — Change task duration\n"
-    "/category `<number> <type>` — Change task category\n"
-    "/deadline `<number> <YYYY-MM-DD>` — Set a deadline (or `clear`)\n"
-    "/depends `<number> <other>` — Schedule task after another task\n"
-    "/undepends `<number> <other>` — Remove a dependency\n"
-    "/done `<number>` — Mark a task complete\n"
-    "/delete `<number>` — Remove a task\n"
-    "/clear — Remove all completed tasks\n"
-    "/schedule — Preview next week's plan\n"
-    "/endweek — End-of-week review: tick off what's done, carry over the rest\n"
-    "/event `<day> <HH:MM> <HH:MM> <title>` — Pin a fixed event to the schedule\n"
-    "/events — List upcoming fixed events\n"
-    "/delevent `<number>` — Remove a fixed event\n"
-    "/setup — View your weekly template\n\n"
-    "Every *Sunday at 8 PM* I'll suggest next week's schedule automatically."
+    "👋 <b>Your ADHD-friendly week planner</b>\n\n"
+    "<b>Add tasks:</b> send any message, or hold 🎙️ and say them — "
+    "\"call the bank, email the landlord and finish the report\" becomes 3 tasks.\n\n"
+    "<b>Every day</b>\n"
+    "/today — today's plan, tap to tick things off\n"
+    "/now — what to do right now, and what's next\n"
+    "/briefs on — morning, afternoon and evening check-ins with coaching from Claude\n\n"
+    "<b>Every week</b>\n"
+    "/plan — plan the week: work hours, partner, family, exercise, side project, down time\n"
+    "/review — rate what worked; Claude suggests changes you can apply with one tap\n"
+    "/coach <i>question</i> — ask about habits, routines, your schedule\n\n"
+    "<b>Settings</b>\n"
+    "/areas — life areas and weekly hours · /fixed — work hours and routines\n"
+    "/setup — everything at a glance · /set — day start/end and buffer\n\n"
+    "<b>Tasks</b>\n"
+    "/list · /done <i>n</i> · /delete <i>n</i> · /priority <i>n level</i> · /duration <i>n min</i>\n"
+    "/category <i>n type</i> · /deadline <i>n YYYY-MM-DD</i> · /depends <i>n other</i> · /clear\n"
+    "/event <i>day HH:MM HH:MM title</i> · /events · /delevent <i>n</i> · /endweek\n\n"
+    "Work tasks (deep, review, planning, calls, admin) go on a daily work list you pick from during "
+    "work hours. 🏠 Personal tasks get their own slot; 🛠 side-project tasks ride on side-project time.\n\n"
+    "❓ <b>/faq</b> — step-by-step help for adding, changing and removing anything."
 )
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     register_user(user_id)
     if is_new_user(user_id):
-        context.user_data["ob"] = {"work_day_nums": [1, 2, 3]}
+        context.user_data["ob"] = {"work_day_nums": [0, 1, 2, 3, 4]}
         await update.message.reply_text(
             "👋 Welcome to *Weekly Planner Bot*!\n\n"
             "Let's set up your personal work template in a few taps.\n\n"
             "*Which days do you work?*\n_(tap to toggle on/off, then confirm)_",
             parse_mode="Markdown",
-            reply_markup=ob_days_keyboard(set([1, 2, 3])),
+            reply_markup=ob_days_keyboard(set([0, 1, 2, 3, 4])),
         )
     else:
-        await update.message.reply_text(HELP_TEXT, parse_mode="Markdown")
+        await update.message.reply_text(HELP_TEXT, parse_mode="HTML")
 
 
 async def cmd_setup(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id  = update.effective_user.id
+    user_id = update.effective_user.id
     register_user(user_id)
-    cfg      = load_config(user_id)
-    day_nums = cfg.get("work_day_nums", [1, 2, 3])
-    work_str = "  ·  ".join(DAY_NAMES[d] for d in sorted(day_nums))
-    rest_str = "  ·  ".join(DAY_NAMES[d] for d in range(7) if d not in day_nums)
-    await update.message.reply_text(
-        "⚙️ *Your Weekly Template*\n\n"
-        f"• Work days:      `{work_str}`\n"
-        f"• Rest days:      `{rest_str}`\n"
-        f"• Work start:     `{cfg['work_start_hour']}:00`\n"
-        f"• Active window:  `{cfg['active_hours']} h/day`\n"
-        f"• Work block:     `{fmt_duration(cfg['work_block_minutes'])}`\n"
-        f"• Break length:   `{fmt_duration(cfg['break_minutes'])}`\n"
-        f"• Sleep block:    `{cfg['sleep_hours']} h`\n\n"
-        "To change a setting:\n"
-        "`/set days tue,wed,thu`\n"
-        "`/set work_start 6`  ·  `/set active 20`\n"
-        "`/set block 150`  ·  `/set break 30`  ·  `/set sleep 4`",
-        parse_mode="Markdown",
+    lf = load_life(user_id)
+    b = lf["briefs"]
+    text = (
+        "⚙️ <b>Your settings</b>\n\n"
+        f"🕖 Day: {lf['day_start']}–{lf['day_end']} · {lf['buffer']} min buffer between blocks\n"
+        f"🔔 Briefs: {'on' if lf.get('briefs_on') else 'off'} "
+        f"({b['morning']} / {b['afternoon']} / {b['evening']}) · "
+        f"review {life.DAY_ABBR[lf['review']['day']]} {lf['review']['time']}\n\n"
+        + fmt_fixed(lf).split("\n\nAdd:")[0] + "\n\n"
+        + fmt_areas(lf).split("\n\nChange:")[0] + "\n\n"
+        "Change: /fixed · /areas · /briefs · <code>/set day_start 07:00</code> · "
+        "<code>/set day_end 23:00</code> · <code>/set buffer 10</code>"
     )
+    await update.message.reply_text(text, parse_mode="HTML")
 
 
 async def cmd_set(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     register_user(user_id)
-    key_map = {
-        "work_start": "work_start_hour",
-        "active":     "active_hours",
-        "block":      "work_block_minutes",
-        "break":      "break_minutes",
-        "sleep":      "sleep_hours",
-    }
-    if len(context.args) != 2:
-        await update.message.reply_text(
-            "Usage: `/set <key> <value>`\nKeys: `days`, `work_start`, `active`, `block`, `break`, `sleep`",
-            parse_mode="Markdown",
-        )
-        return
-
-    key = context.args[0]
-    cfg = load_config(user_id)
-
-    if key == "days":
-        names   = [n.strip().lower() for n in context.args[1].split(",")]
-        unknown = [n for n in names if n not in DAY_MAP]
-        if unknown:
-            await update.message.reply_text(f"Unknown day(s): {', '.join(unknown)}\nUse: mon, tue, wed, thu, fri, sat, sun")
-            return
-        day_nums = sorted(set(DAY_MAP[n] for n in names))
-        cfg["work_day_nums"] = day_nums
-        save_config(user_id, cfg)
-        work_str = "  ·  ".join(DAY_NAMES[d] for d in day_nums)
-        rest_str = "  ·  ".join(DAY_NAMES[d] for d in range(7) if d not in day_nums)
-        await update.message.reply_text(
-            f"✅ Work days updated.\n\n💼 Work: `{work_str}`\n🌿 Rest: `{rest_str}`",
-            parse_mode="Markdown",
-        )
-        return
-
-    if key not in key_map:
-        await update.message.reply_text(
-            "Unknown key. Options: `days`, `work_start`, `active`, `block`, `break`, `sleep`",
-            parse_mode="Markdown",
-        )
-        return
+    args = context.args
+    lf = load_life(user_id)
     try:
-        val = int(context.args[1])
-    except ValueError:
-        await update.message.reply_text("Value must be a whole number.")
+        key, value = args[0].lower(), args[1]
+        if key in ("day_start", "day_end"):
+            datetime.strptime(value, "%H:%M")
+            lf[key] = value
+        elif key == "buffer":
+            v = int(value)
+            if not 0 <= v <= 60:
+                raise ValueError
+            lf["buffer"] = v
+        else:
+            raise ValueError
+    except (ValueError, IndexError):
+        await update.message.reply_text(
+            "Usage: <code>/set day_start 07:00</code> · <code>/set day_end 23:00</code> · "
+            "<code>/set buffer 10</code> (minutes between blocks)\n"
+            "Work hours and routines: /fixed · Life areas: /areas",
+            parse_mode="HTML",
+        )
         return
-    cfg[key_map[key]] = val
-    save_config(user_id, cfg)
-    await update.message.reply_text(f"✅ `{key}` updated to `{val}`.", parse_mode="Markdown")
+    save_life(user_id, lf)
+    await update.message.reply_text(f"✅ {key} → {value}\n/plan to rebuild your week with it.")
 
 
 async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -608,6 +359,12 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ob = context.user_data.get("ob", {})
     if ob.get("step") in OB_QUESTIONS:
         await handle_onboarding_input(update, context)
+    elif context.user_data.get("awaiting") == "reflection":
+        await finish_review(update.message, update.effective_user.id, context.user_data,
+                            update.message.text.strip())
+    elif (nums := voice.parse_done_numbers(update.message.text)) and await offer_done(
+            update.message.reply_text, update.effective_user.id, context, nums, update.message.text.strip()):
+        pass
     else:
         await _add_task(update, update.message.text.strip())
 
@@ -641,9 +398,25 @@ async def handle_onboarding_input(update: Update, context: ContextTypes.DEFAULT_
         if active == 0:
             await update.message.reply_text("End time can't be the same as start time.")
             return
-        ob["active_hours"] = active
-        ob["end_hour"]     = val
-        ob["step"] = "block_mins"
+        ob.pop("step")
+        cfg = {**DEFAULT_CONFIG, "work_day_nums": ob.get("work_day_nums", [0, 1, 2, 3, 4])}
+        save_config(user_id, cfg)
+        lf = load_life(user_id)
+        start_hm, end_hm = f"{ob['work_start_hour']:02d}:00", f"{val:02d}:00"
+        if end_hm <= start_hm:
+            end_hm = "23:59"
+        lf["fixed"] = [f for f in lf["fixed"] if f["area"] != "work"] + [{
+            "name": "Work", "area": "work", "days": sorted(cfg["work_day_nums"]),
+            "start": start_hm, "end": end_hm,
+        }]
+        save_life(user_id, lf)
+        await update.message.reply_text(
+            f"🎉 <b>You're set!</b> Work: {life.fmt_days(cfg['work_day_nums'])} {start_hm}–{end_hm}\n\n"
+            "I've added starter targets for partner time, family, exercise, a side project and "
+            "down time — tweak them with /areas.\n\n" + HELP_TEXT,
+            parse_mode="HTML",
+        )
+        return
 
     elif step == "block_mins":
         if val <= 0:
@@ -692,8 +465,7 @@ async def handle_onboarding_input(update: Update, context: ContextTypes.DEFAULT_
     await update.message.reply_text(OB_QUESTIONS[ob["step"]], parse_mode="Markdown")
 
 
-async def _add_task(update: Update, title: str):
-    user_id = update.effective_user.id
+def _create_task(user_id, title):
     register_user(user_id)
     tasks   = load_tasks(user_id)
     task_id = max((t["id"] for t in tasks), default=0) + 1
@@ -704,8 +476,150 @@ async def _add_task(update: Update, title: str):
         "deadline": None, "depends_on": [],
     })
     save_tasks(user_id, tasks)
+    return task_id
+
+
+async def _add_task(update: Update, title: str):
+    task_id = _create_task(update.effective_user.id, title)
     await update.message.reply_text(
         f"✅ *{title}* added!\n\nWhat's the priority?",
+        parse_mode="Markdown",
+        reply_markup=priority_keyboard(task_id),
+    )
+
+
+def voice_keyboard(n):
+    rows = [[InlineKeyboardButton(
+        f"✅ Add {n} tasks" if n > 1 else "✅ Add task", callback_data="vc:all")]]
+    if n > 1:
+        rows.append([InlineKeyboardButton("📝 Keep as one task", callback_data="vc:one")])
+    rows.append([InlineKeyboardButton("❌ Cancel", callback_data="vc:no")])
+    return InlineKeyboardMarkup(rows)
+
+
+def complete_tasks(user_id, task_ids):
+    """Mark tasks done and take them out of today's remaining and future plan."""
+    task_ids = set(task_ids)
+    tasks = load_tasks(user_id)
+    for t in tasks:
+        if t["id"] in task_ids:
+            t["done"] = True
+    save_tasks(user_id, tasks)
+    now = now_local()
+    today, hm = now.date().isoformat(), now.strftime("%H:%M")
+    store = load_days(user_id)
+    changed = False
+    for iso, day in store.items():
+        if iso < today:
+            continue
+        keep = [i for i in day["items"]
+                if not (i.get("task_id") in task_ids and (iso > today or i["start"] > hm))]
+        if iso > today:   # today's work list keeps them, shown as ✅
+            wl = [w for w in day.get("work_list", []) if w["task_id"] not in task_ids]
+            if len(wl) != len(day.get("work_list", [])):
+                day["work_list"], changed = wl, True
+        if len(keep) != len(day["items"]):
+            day["items"], changed = keep, True
+    if changed:
+        save_days(user_id, store)
+
+
+def done_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("✅ Yes, mark done", callback_data="vd:yes")],
+        [InlineKeyboardButton("➕ No — add it as a task", callback_data="vd:add"),
+         InlineKeyboardButton("❌ Cancel", callback_data="vd:no")],
+    ])
+
+
+async def offer_done(reply_fn, user_id, context, numbers, text):
+    """Ask to confirm completing tasks by their /list numbers."""
+    tasks = load_tasks(user_id)
+    found, missing = [], []
+    for n in numbers:
+        (found if 1 <= n <= len(tasks) else missing).append(n)
+    if not found:
+        await reply_fn(f"There's no task number {', '.join(map(str, missing))} — /list shows the numbers.")
+        return True
+    lines = []
+    for n in found:
+        t = tasks[n - 1]
+        lines.append(f"{n}. {t['title']}" + ("  (already done)" if t.get("done") else ""))
+    note = f"\n\nNo task number {', '.join(map(str, missing))} — check /list." if missing else ""
+    context.user_data["voice_done"] = {"ids": [tasks[n - 1]["id"] for n in found], "text": text}
+    await reply_fn(f"Mark {'these' if len(found) > 1 else 'this'} as done?\n\n" + "\n".join(lines) + note,
+                   reply_markup=done_keyboard())
+    return True
+
+
+_transcribe_lock = asyncio.Semaphore(1)   # one transcription at a time on this machine
+_voice_times     = defaultdict(list)      # user_id → recent voice-note timestamps
+
+
+async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg    = update.message
+    media  = msg.voice or msg.audio
+    # duration and size are claimed by the sender's app: checked here, and enforced again below
+    if (media.duration or 0) > MAX_VOICE_SECONDS or not media.file_size or media.file_size > MAX_VOICE_BYTES:
+        await msg.reply_text(f"⚠️ Voice notes can be up to {MAX_VOICE_SECONDS // 60} minutes. "
+                             "Try a shorter one, or split it in two.")
+        return
+    now_ts = datetime.now().timestamp()
+    recent = [t for t in _voice_times[update.effective_user.id] if now_ts - t < 3600]
+    if len(recent) >= VOICE_PER_HOUR:
+        await msg.reply_text("⚠️ That's a lot of voice notes this hour — try again in a bit, or type it.")
+        return
+    _voice_times[update.effective_user.id] = recent + [now_ts]
+    status = await msg.reply_text("🎙️ Transcribing…")
+    fd, path = tempfile.mkstemp(suffix=".oga")
+    os.close(fd)
+    try:
+        tg_file = await media.get_file()
+        await tg_file.download_to_drive(path)
+        if os.path.getsize(path) > MAX_VOICE_BYTES:        # real size, not the claimed one
+            await status.edit_text("⚠️ That voice note is too big. Try a shorter one.")
+            return
+        async with _transcribe_lock:
+            text = await asyncio.to_thread(voice.transcribe, path, MAX_VOICE_SECONDS)
+    except Exception:
+        logger.exception("Voice transcription failed")
+        await status.edit_text("⚠️ Couldn't transcribe that voice note. Please try again or type it.")
+        return
+    finally:
+        os.remove(path)
+
+    if context.user_data.get("awaiting") == "reflection":
+        await status.edit_text(f"🎙️ “{text}”")
+        await finish_review(msg, update.effective_user.id, context.user_data, text)
+        return
+
+    numbers = voice.parse_done_numbers(text)
+    if numbers and await offer_done(status.edit_text, update.effective_user.id, context, numbers, text):
+        return
+
+    tasks = voice.split_tasks(text)
+    if not tasks:
+        await status.edit_text("🤷 I couldn't hear any tasks in that. Try again?")
+        return
+    context.user_data["voice"] = {"transcript": text, "tasks": tasks}
+    lines = "\n".join(f"{i}. {t}" for i, t in enumerate(tasks, 1))
+    await status.edit_text(
+        f"🎙️ I heard:\n“{text}”\n\n📝 Tasks:\n{lines}",
+        reply_markup=voice_keyboard(len(tasks)),
+    )
+
+
+async def _prompt_next_voice_task(message, context):
+    """Ask priority for the next task created from a voice note, if any remain."""
+    queue = context.user_data.get("voice_queue", [])
+    if not queue:
+        context.user_data.pop("voice_current", None)
+        return
+    task_id, title = queue.pop(0)
+    context.user_data["voice_current"] = task_id
+    left = f"  _({len(queue)} more after this)_" if queue else ""
+    await message.reply_text(
+        f"✅ *{title}* added!{left}\n\nWhat's the priority?",
         parse_mode="Markdown",
         reply_markup=priority_keyboard(task_id),
     )
@@ -721,8 +635,14 @@ async def cmd_list(update: Update, context: ContextTypes.DEFAULT_TYPE):
     today      = datetime.now().date()
     pending_ids = {t["id"] for t in tasks if not t.get("done")}
     id_to_title = {t["id"]: t["title"] for t in tasks}
-    lines = ["📋 *Your Tasks:*\n"]
-    for i, t in enumerate(tasks, 1):
+    lines = ["📋 *To do:*\n"]
+    order = [(i, t) for i, t in enumerate(tasks, 1) if not t.get("done")]
+    done  = [(i, t) for i, t in enumerate(tasks, 1) if t.get("done")]
+    if not order:
+        lines.append("_Nothing left — nice!_")
+    for n, (i, t) in enumerate(order + done):
+        if done and n == len(order):
+            lines.append("\n✅ *Completed:*\n")
         status  = "✅" if t["done"] else "⬜"
         pri     = PRIORITY_EMOJI.get(t.get("priority", "medium"), "🟡")
         cat     = CATEGORIES.get(t.get("category", "deep"), {}).get("emoji", "💼")
@@ -750,6 +670,8 @@ async def cmd_list(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         lines.append(line)
 
+    if order:
+        lines.append("\n_Finished something? Say 🎙️ “done 2 and 5” or send_ `/done 2 5`")
     text = "\n".join(lines)
     if len(text) <= 4096:
         await update.message.reply_text(text, parse_mode="Markdown")
@@ -835,17 +757,18 @@ async def cmd_duration(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_done(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     register_user(user_id)
-    if not context.args:
-        await update.message.reply_text("Usage: /done 2")
-        return
     try:
-        idx   = int(context.args[0]) - 1
-        tasks = load_tasks(user_id)
-        tasks[idx]["done"] = True
-        save_tasks(user_id, tasks)
-        await update.message.reply_text(f"✅ Marked task {idx + 1} as done!")
-    except (ValueError, IndexError):
-        await update.message.reply_text("⚠️ Invalid task number. Use /list to see numbers.")
+        numbers = [int(a.strip(",")) for a in context.args]
+    except ValueError:
+        numbers = []
+    tasks = load_tasks(user_id)
+    if not numbers or any(not 1 <= n <= len(tasks) for n in numbers):
+        await update.message.reply_text("Usage: /done 2  or  /done 2 5 7  (numbers from /list)\n"
+                                        "Or just say it: 🎙️ “done 2 and 5”.")
+        return
+    complete_tasks(user_id, [tasks[n - 1]["id"] for n in numbers])
+    names = "\n".join(f"  ✅ {n}. {tasks[n - 1]['title']}" for n in numbers)
+    await update.message.reply_text(f"🎉 Done and off your schedule:\n{names}")
 
 
 async def cmd_delete(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1067,45 +990,7 @@ async def cmd_endweek(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_schedule(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id  = update.effective_user.id
-    register_user(user_id)
-    schedule = generate_weekly_schedule(user_id)
-    save_schedule(user_id, schedule)
-    overflow = schedule.get("_overflow", {})
-    await send_schedule(update.message.reply_text, schedule, user_id)
-    if overflow.get("tasks"):
-        h, m  = divmod(overflow["minutes"], 60)
-        dur   = f"{h}h {m}min" if m else f"{h}h"
-        names = "\n".join(f"  • {t}" for t in overflow["tasks"])
-        await update.message.reply_text(
-            f"⚠️ *{dur} of tasks didn't fit this week:*\n{names}\n\n"
-            "Add a work day (`/set days`) or reduce task durations to fit them in.",
-            parse_mode="Markdown",
-        )
-
-
-async def send_schedule(reply_fn, schedule, user_id):
-    """Send schedule, splitting into per-day messages if it exceeds Telegram's 4096 char limit."""
-    full = format_schedule(schedule, user_id)
-    if len(full) <= 4096:
-        await reply_fn(full, parse_mode="Markdown", reply_markup=confirm_keyboard())
-        return
-
-    # Send one message per day
-    days = [(d, v) for d, v in schedule.items() if not d.startswith("_")]
-    for i, (day, data) in enumerate(days):
-        date_obj = datetime.strptime(data["date"], "%Y-%m-%d")
-        lines = [f"*{date_obj.strftime('%a  %-d %b')}*"]
-        for b in data["blocks"]:
-            line = _fmt_block(b)
-            if line:
-                lines.append(line)
-        is_last = i == len(days) - 1
-        await reply_fn(
-            "\n".join(lines),
-            parse_mode="Markdown",
-            reply_markup=confirm_keyboard() if is_last else None,
-        )
+    await cmd_plan(update, context)
 
 
 async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1124,6 +1009,118 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text(
             "No problem — update your tasks then /schedule again to regenerate."
         )
+
+    elif data == "noop":
+        pass
+
+    elif data.startswith("vd:"):
+        pending = context.user_data.pop("voice_done", None)
+        if not pending:
+            await query.edit_message_text("That has expired — say it again, or use /done.")
+            return
+        choice = data.split(":")[1]
+        if choice == "yes":
+            complete_tasks(user_id, pending["ids"])
+            titles = [t["title"] for t in load_tasks(user_id) if t["id"] in set(pending["ids"])]
+            await query.edit_message_text(
+                "🎉 Done and off your schedule:\n" + "\n".join(f"  ✅ {t}" for t in titles)
+                + "\n\n/list to see what's left.")
+        elif choice == "add":
+            await query.edit_message_reply_markup(reply_markup=None)
+            task_id = _create_task(user_id, pending["text"])
+            await query.message.reply_text(
+                f"✅ *{pending['text']}* added!\n\nWhat's the priority?",
+                parse_mode="Markdown", reply_markup=priority_keyboard(task_id))
+        else:
+            await query.edit_message_text("Cancelled — nothing changed.")
+
+    elif data == "faq_menu":
+        await query.edit_message_text(faq.INTRO, parse_mode="HTML", reply_markup=faq_menu())
+
+    elif data.startswith("faq:"):
+        text = faq.page(data.split(":", 1)[1])
+        if text:
+            await query.edit_message_text(text, parse_mode="HTML", reply_markup=faq_back())
+
+    elif data.startswith("mk:"):
+        _, iso, item_id = data.split(":", 2)
+        store = load_days(user_id)
+        day = store.get(iso)
+        if not day:
+            await query.answer("That day isn't in your plan any more.", show_alert=True)
+            return
+        for i in day["items"]:
+            if i["id"] == item_id:
+                i["status"] = STATUS_NEXT[i.get("status")]
+                break
+        save_days(user_id, store)
+        await query.edit_message_reply_markup(reply_markup=day_keyboard(day, user_id))
+
+    elif data.startswith("wl:"):
+        _, iso, task_id = data.split(":", 2)
+        tasks = load_tasks(user_id)
+        t = next((t for t in tasks if t["id"] == int(task_id)), None)
+        if t and not t.get("done"):
+            complete_tasks(user_id, [t["id"]])
+        elif t:
+            t["done"] = False
+            save_tasks(user_id, tasks)
+        day = load_days(user_id).get(iso)
+        if day:
+            await query.edit_message_reply_markup(reply_markup=day_keyboard(day, user_id))
+
+    elif data.startswith("rw:"):
+        rv = context.user_data.get("review2")
+        if not rv:
+            await query.answer("That review has expired — send /review.", show_alert=True)
+            return
+        _, n, rating = data.split(":")
+        key = rv["items"][int(n)]["key"]
+        if rv["ratings"].get(key) == rating:
+            rv["ratings"].pop(key)
+        else:
+            rv["ratings"][key] = rating
+        await query.edit_message_reply_markup(reply_markup=review_keyboard_v2(rv["items"], rv["ratings"]))
+
+    elif data == "rw_done":
+        if not context.user_data.get("review2"):
+            await query.answer("That review has expired — send /review.", show_alert=True)
+            return
+        context.user_data["awaiting"] = "reflection"
+        await query.edit_message_text(
+            "📝 Anything to add? What worked, what didn't, what got in the way?\n\n"
+            "Send a text or a voice note — or tap Skip.",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Skip →", callback_data="rw_skip")]]),
+        )
+
+    elif data == "rw_skip":
+        await query.edit_message_reply_markup(reply_markup=None)
+        await finish_review(query.message, user_id, context.user_data, "")
+
+    elif data.startswith("ap:"):
+        await apply_suggestion(query, user_id, int(data.split(":")[1]))
+
+    elif data == "plan_next":
+        plan = make_plan(user_id, life.next_monday(now_local().date()))
+        await reply_long(query.message.reply_text, format_plan(user_id, plan))
+
+    elif data.startswith("vc:"):
+        pending = context.user_data.pop("voice", None)
+        if not pending:
+            await query.edit_message_text("That voice note has expired — send it again.")
+            return
+        choice = data.split(":")[1]
+        if choice == "no":
+            await query.edit_message_text("❌ Voice note discarded.")
+            return
+        titles = pending["tasks"] if choice == "all" else [pending["transcript"]]
+        created = [(_create_task(user_id, t), t) for t in titles]
+        names = "\n".join(f"  • {t}" for _, t in created)
+        await query.edit_message_text(
+            f"📥 Added {len(created)} task{'s' if len(created) != 1 else ''}:\n{names}"
+        )
+        context.user_data["voice_queue"] = created
+        await _prompt_next_voice_task(query.message, context)
 
     elif data.startswith("pri:"):
         _, task_id_str, level = data.split(":")
@@ -1181,6 +1178,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "Task saved! Send another or /list to see all.",
             parse_mode="Markdown",
         )
+        if context.user_data.get("voice_current") == task_id:
+            await _prompt_next_voice_task(query.message, context)
 
     # ── End-of-week review ───────────────────────────────────────────────────
 
@@ -1242,6 +1241,693 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
 
+# ─── CLAUDE ACCESS ────────────────────────────────────────────────────────────
+
+_ai_usage = defaultdict(int)   # (user_id, date) → Claude calls today
+
+
+def ai_allowed(user_id):
+    """True (and counts one call) if this user may use Claude right now."""
+    if user_id not in AI_USERS:
+        return False
+    key = (user_id, datetime.now().date())
+    if _ai_usage[key] >= AI_DAILY_LIMIT:
+        logger.warning("Claude daily limit reached for %s", user_id)
+        return False
+    _ai_usage[key] += 1
+    return True
+
+
+AI_DENIED = ("Claude coaching isn't switched on for your account, or today's limit is used up. "
+             "Everything else works as normal.")
+
+
+# ─── LIFE PLANNER ─────────────────────────────────────────────────────────────
+
+TZ          = ZoneInfo(os.environ.get("PLANNER_TZ", "Europe/London"))
+STATUS_MARK = {None: "⬜", "done": "✅", "partial": "🌓", "skipped": "❌"}
+STATUS_NEXT = {None: "done", "done": "partial", "partial": "skipped", "skipped": None}
+RATING_MARK = {"worked": "✅", "partly": "🌓", "didnt": "❌"}
+FIXED_EMOJI = {"work": "💼", "routine": "🔁"}
+KEEP_DAYS   = 70
+
+
+def now_local():
+    return datetime.now(TZ).replace(tzinfo=None)
+
+
+def ptb_day(weekday):
+    """Python weekday (0=Mon) → PTB run_daily day (0=Sun)."""
+    return (weekday + 1) % 7
+
+
+def esc(s):
+    return html.escape(str(s), quote=False)
+
+
+def load_life(user_id):
+    return life.merge_life(load_config(user_id).get("life"))
+
+
+def save_life(user_id, lf):
+    cfg = load_config(user_id)
+    cfg["life"] = lf
+    save_config(user_id, cfg)
+
+
+def load_days(user_id):
+    path = _path(user_id, "days")
+    return json.load(open(path)) if os.path.exists(path) else {}
+
+
+def save_days(user_id, days):
+    cutoff = (now_local().date() - timedelta(days=KEEP_DAYS)).isoformat()
+    days = {k: v for k, v in days.items() if k >= cutoff}
+    _atomic_write(_path(user_id, "days"), days, indent=1, ensure_ascii=False)
+
+
+def load_reviews(user_id):
+    path = _path(user_id, "reviews")
+    return json.load(open(path)) if os.path.exists(path) else []
+
+
+def save_reviews(user_id, reviews):
+    _atomic_write(_path(user_id, "reviews"), reviews[-26:], indent=1, ensure_ascii=False)
+
+
+def make_plan(user_id, start=None):
+    """Plan 7 days from `start` (default: from now) and store them, keeping recorded progress."""
+    now   = now_local()
+    start = start or now.date()
+    plan  = life.build_plan(start, load_life(user_id), load_tasks(user_id),
+                            load_events(user_id), now=now)
+    store = load_days(user_id)
+    today = now.date().isoformat()
+    for day in plan["days"]:
+        old = store.get(day["date"])
+        if old and day["date"] == today:
+            # keep what already happened today, with its status; re-plan the rest
+            now_hm  = now.strftime("%H:%M")
+            by_slot = {(i["title"], i["start"]): i for i in old["items"]}
+            for i in day["items"]:
+                prev = by_slot.get((i["title"], i["start"]))
+                if prev:
+                    i["status"] = prev.get("status")
+            seen = {(i["title"], i["start"]) for i in day["items"]}
+            day["items"] += [i for i in old["items"]
+                             if i["end"] <= now_hm and (i["title"], i["start"]) not in seen]
+            day["items"].sort(key=lambda i: i["start"])
+            for n, i in enumerate(day["items"]):
+                i["id"] = f"{n}"
+        elif old and day["date"] < today:
+            continue
+        else:
+            for n, i in enumerate(day["items"]):
+                i["id"] = f"{n}"
+        store[day["date"]] = day
+    save_days(user_id, store)
+    save_schedule(user_id, {"start": plan["start"], "overflow": plan["overflow"],
+                            "generated": now.isoformat(timespec="minutes")})
+    return plan
+
+
+def get_day(user_id, day_date, create=True):
+    day = load_days(user_id).get(day_date.isoformat())
+    if day is None and create:
+        make_plan(user_id)
+        day = load_days(user_id).get(day_date.isoformat())
+    return day
+
+
+def week_days(user_id, monday):
+    store = load_days(user_id)
+    return [store[d] for d in ((monday + timedelta(days=i)).isoformat() for i in range(7)) if d in store]
+
+
+def item_emoji(item, lf):
+    if item["kind"] == "area":
+        return lf["areas"].get(item["area"], {}).get("emoji", "•")
+    if item["kind"] == "fixed":
+        return FIXED_EMOJI.get(item["area"], "🔁")
+    if item["kind"] == "event":
+        return "📌"
+    return "🏠"
+
+
+def done_task_ids(user_id):
+    return {t["id"] for t in load_tasks(user_id) if t.get("done")}
+
+
+def fmt_day(day, lf, title=None, from_time=None, done_ids=frozenset()):
+    d = date.fromisoformat(day["date"])
+    lines = [f"<b>{esc(title or d.strftime('%A %-d %b'))}</b>"]
+    for i in day["items"]:
+        if from_time and i["end"] <= from_time:
+            continue
+        mark = f"{STATUS_MARK[i['status']]} " if i.get("status") else ""
+        line = f"{mark}{item_emoji(i, lf)} <code>{i['start']}–{i['end']}</code> {esc(i['title'])}"
+        if i.get("tasks"):
+            line += " → " + esc(", ".join(i["tasks"]))
+        lines.append(line)
+        if i["kind"] == "fixed" and i["area"] == "work" and day.get("work_list"):
+            for w in day["work_list"]:
+                tick = "✅" if w["task_id"] in done_ids else PRIORITY_EMOJI.get(w["priority"], "🟡")
+                lines.append(f"      {tick} {esc(w['title'])} <i>({fmt_duration(w['minutes'])})</i>")
+    return "\n".join(lines)
+
+
+def day_keyboard(day, user_id):
+    """Tap an item to cycle ⬜ → ✅ done → 🌓 partly → ❌ skipped. Work-list rows tick the task."""
+    rows = []
+    done_ids = done_task_ids(user_id)
+    for i in day["items"]:
+        if i["kind"] == "fixed" and i["area"] == "work":
+            for w in day.get("work_list", []):
+                mark = "✅" if w["task_id"] in done_ids else "⬜"
+                label = f"{mark} 💼 {w['title']}"
+                rows.append([InlineKeyboardButton(label[:60], callback_data=f"wl:{day['date']}:{w['task_id']}")])
+            continue
+        label = f"{STATUS_MARK[i.get('status')]} {i['start']} {i['title']}"
+        rows.append([InlineKeyboardButton(label[:60], callback_data=f"mk:{day['date']}:{i['id']}")])
+    return InlineKeyboardMarkup(rows) if rows else None
+
+
+async def reply_long(reply_fn, text, **kw):
+    """Send HTML text, splitting on blank lines to stay under Telegram's 4096-char limit."""
+    chunks, cur = [], ""
+    for part in text.split("\n\n"):
+        if len(cur) + len(part) + 2 > 4000 and cur:
+            chunks.append(cur)
+            cur = part
+        else:
+            cur = f"{cur}\n\n{part}" if cur else part
+    chunks.append(cur)
+    for n, c in enumerate(chunks):
+        extra = kw if n == len(chunks) - 1 else {}
+        await reply_fn(c, parse_mode="HTML", **extra)
+
+
+def format_plan(user_id, plan):
+    lf = load_life(user_id)
+    done_ids = done_task_ids(user_id)
+    store = load_days(user_id)
+    parts = ["🗓️ <b>Your plan</b>"]
+    for d in plan["days"]:
+        parts.append(fmt_day(store.get(d["date"], d), lf, done_ids=done_ids))
+    if plan["overflow"]:
+        parts.append("⚠️ <b>Didn't fit:</b>\n" + "\n".join(f"  • {esc(o)}" for o in plan["overflow"])
+                     + "\n<i>Trim /areas targets, shorten tasks, or move fixed blocks (/fixed).</i>")
+    parts.append("<i>/today to tick things off · /now for what's next · /review at the end of the week</i>")
+    return "\n\n".join(parts)
+
+
+async def cmd_plan(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    register_user(user_id)
+    start = None
+    if context.args and context.args[0].lower() in ("next", "nextweek"):
+        start = life.next_monday(now_local().date())
+    plan = make_plan(user_id, start)
+    await reply_long(update.message.reply_text, format_plan(user_id, plan))
+    if not load_life(user_id).get("briefs_on"):
+        await update.message.reply_text(
+            "Tip: /briefs on sends a morning, afternoon and evening check-in with coaching from Claude."
+        )
+
+
+async def cmd_today(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    register_user(user_id)
+    day = get_day(user_id, now_local().date())
+    await update.message.reply_text(
+        fmt_day(day, load_life(user_id), "Today", done_ids=done_task_ids(user_id)) + "\n\n<i>Tap to mark: ✅ done · 🌓 partly · ❌ skipped</i>",
+        parse_mode="HTML", reply_markup=day_keyboard(day, user_id),
+    )
+
+
+async def cmd_now(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    register_user(user_id)
+    now = now_local()
+    day = get_day(user_id, now.date())
+    lf  = load_life(user_id)
+    hm  = now.strftime("%H:%M")
+    cur = next((i for i in day["items"] if i["start"] <= hm < i["end"]), None)
+    nxt = next((i for i in day["items"] if i["start"] > hm), None)
+    lines = []
+    if cur:
+        lines.append(f"▶️ <b>Now:</b> {item_emoji(cur, lf)} {esc(cur['title'])} (until {cur['end']})")
+        if cur["kind"] == "fixed" and cur["area"] == "work":
+            done_ids = done_task_ids(user_id)
+            todo = [w for w in day.get("work_list", []) if w["task_id"] not in done_ids]
+            if todo:
+                lines.append("Pick one: " + " · ".join(esc(w["title"]) for w in todo[:3]))
+        if cur.get("tasks"):
+            lines.append("Focus: " + esc(", ".join(cur["tasks"])))
+    else:
+        lines.append("▶️ <b>Now:</b> free time — rest, or knock out something small.")
+    if nxt:
+        mins = life.to_min(nxt["start"]) - (now.hour * 60 + now.minute)
+        lines.append(f"⏭ <b>Next:</b> {item_emoji(nxt, lf)} {esc(nxt['title'])} at {nxt['start']} (in {fmt_duration(mins)})")
+    else:
+        lines.append("⏭ Nothing else planned today.")
+    await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+
+
+# ── settings: areas, fixed blocks, briefs ────────────────────────────────────
+
+def fmt_areas(lf):
+    lines = ["🎯 <b>Life areas</b> (weekly targets)\n"]
+    for k, a in lf["areas"].items():
+        lines.append(f"{a['emoji']} <b>{esc(a['label'])}</b> <code>{k}</code>: {a['hours']}h/week, "
+                     f"{fmt_duration(a['block'])} blocks, {a['when']}")
+    lines.append("\nChange: <code>/area exercise hours 4</code> · <code>/area side block 60</code> · "
+                 "<code>/area partner when evening</code>\n"
+                 f"When: {', '.join(life.WHEN_CHOICES)}\n"
+                 "Add: <code>/area add reading 2 📚 Reading</code> · Remove: <code>/area del reading</code>")
+    return "\n".join(lines)
+
+
+async def cmd_areas(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    register_user(update.effective_user.id)
+    await update.message.reply_text(fmt_areas(load_life(update.effective_user.id)), parse_mode="HTML")
+
+
+def apply_area_change(lf, key, field, value):
+    """Validate and apply one area change. Returns a confirmation or raises ValueError."""
+    if key not in lf["areas"]:
+        raise ValueError(f"No area called '{key}'. See /areas.")
+    a = lf["areas"][key]
+    if field == "hours":
+        v = float(value)
+        if not 0 <= v <= 40:
+            raise ValueError("Hours must be 0–40 per week.")
+        a["hours"] = int(v) if v == int(v) else v
+        return f"{a['emoji']} {a['label']}: {a['hours']}h/week"
+    if field == "block":
+        v = int(float(value))
+        if not 15 <= v <= 240:
+            raise ValueError("Block length must be 15–240 minutes.")
+        a["block"] = v
+        return f"{a['emoji']} {a['label']}: {fmt_duration(v)} blocks"
+    if field == "when":
+        if value not in life.WHEN_CHOICES:
+            raise ValueError(f"When must be one of: {', '.join(life.WHEN_CHOICES)}")
+        a["when"] = value
+        return f"{a['emoji']} {a['label']}: {value}"
+    raise ValueError("Field must be hours, block or when.")
+
+
+async def cmd_area(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    register_user(user_id)
+    args = context.args
+    lf = load_life(user_id)
+    try:
+        if len(args) >= 4 and args[0] == "add":
+            key, hours, emoji, label = args[1].lower(), float(args[2]), args[3], " ".join(args[4:]) or args[1]
+            lf["areas"][key] = {"label": label, "emoji": emoji, "hours": 0, "block": 60, "when": "any"}
+            msg = apply_area_change(lf, key, "hours", hours)
+        elif len(args) == 2 and args[0] == "del":
+            if lf["areas"].pop(args[1].lower(), None) is None:
+                raise ValueError(f"No area called '{args[1]}'.")
+            msg = f"Removed {args[1]}"
+        elif len(args) == 3:
+            msg = apply_area_change(lf, args[0].lower(), args[1].lower(), args[2].lower())
+        else:
+            await update.message.reply_text(fmt_areas(lf), parse_mode="HTML")
+            return
+    except ValueError as e:
+        await update.message.reply_text(f"⚠️ {e}")
+        return
+    save_life(user_id, lf)
+    await update.message.reply_text(f"✅ {msg}\n/plan to rebuild your week with it.")
+
+
+def fmt_fixed(lf):
+    lines = ["📌 <b>Fixed blocks</b> (planned around)\n"]
+    for n, f in enumerate(lf["fixed"], 1):
+        lines.append(f"{n}. {FIXED_EMOJI.get(f['area'], '🔁')} {esc(f['name'])}: "
+                     f"{life.fmt_days(f['days'])} {f['start']}–{f['end']}")
+    lines.append("\nAdd: <code>/fixed add weekdays 08:30 16:30 Work</code>\n"
+                 "<code>/fixed add mon,wed 19:00 20:00 Football</code>\n"
+                 "Remove: <code>/fixed del 2</code>\n"
+                 "Days: daily, weekdays, weekend, mon-fri, tue,thu")
+    return "\n".join(lines)
+
+
+async def cmd_fixed(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    register_user(user_id)
+    args = context.args
+    lf = load_life(user_id)
+    try:
+        if len(args) >= 5 and args[0] == "add":
+            days = life.parse_days(args[1])
+            for t in args[2:4]:
+                datetime.strptime(t, "%H:%M")
+            if args[3] <= args[2]:
+                raise ValueError("End must be after start.")
+            name = " ".join(args[4:])
+            area = "work" if name.lower().startswith("work") else "routine"
+            lf["fixed"].append({"name": name, "area": area, "days": days, "start": args[2], "end": args[3]})
+            msg = f"Added {name}: {life.fmt_days(days)} {args[2]}–{args[3]}"
+        elif len(args) == 2 and args[0] == "del":
+            removed = lf["fixed"].pop(int(args[1]) - 1)
+            msg = f"Removed {removed['name']}"
+        else:
+            await update.message.reply_text(fmt_fixed(lf), parse_mode="HTML")
+            return
+    except (ValueError, IndexError) as e:
+        await update.message.reply_text(f"⚠️ {e or 'Invalid input'}\n\n" + fmt_fixed(lf).split("\n\n", 1)[1],
+                                        parse_mode="HTML")
+        return
+    save_life(user_id, lf)
+    await update.message.reply_text(f"✅ {msg}\n/plan to rebuild your week with it.")
+
+
+async def cmd_briefs(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    register_user(user_id)
+    lf, args = load_life(user_id), context.args
+    try:
+        if len(args) == 1 and args[0] in ("on", "off"):
+            lf["briefs_on"] = args[0] == "on"
+        elif len(args) == 2 and args[0] in lf["briefs"]:
+            datetime.strptime(args[1], "%H:%M")
+            lf["briefs"][args[0]] = args[1]
+        elif len(args) == 3 and args[0] == "review":
+            lf["review"] = {"day": life.parse_days(args[1])[0], "time": args[2]}
+            datetime.strptime(args[2], "%H:%M")
+        elif args:
+            raise ValueError
+    except (ValueError, IndexError):
+        await update.message.reply_text("⚠️ Couldn't read that. See /briefs for examples.")
+        return
+    if args:
+        save_life(user_id, lf)
+        schedule_user_jobs(context.application.job_queue, user_id)
+    b = lf["briefs"]
+    state = "ON" if lf.get("briefs_on") else "OFF"
+    await update.message.reply_text(
+        f"🔔 <b>Daily briefs: {state}</b>\n"
+        f"☀️ Morning {b['morning']} · 🌤 Afternoon {b['afternoon']} · 🌙 Evening {b['evening']}\n"
+        f"🧭 Weekly review: {life.DAY_ABBR[lf['review']['day']]} {lf['review']['time']}\n\n"
+        "<code>/briefs on</code> · <code>/briefs off</code> · <code>/briefs morning 07:15</code>\n"
+        "<code>/briefs review sun 18:00</code>",
+        parse_mode="HTML",
+    )
+
+
+# ── daily briefs ─────────────────────────────────────────────────────────────
+
+def recent_stats(user_id, days=7):
+    today = now_local().date()
+    store = load_days(user_id)
+    recent = [store[d] for d in ((today - timedelta(days=i)).isoformat() for i in range(1, days + 1)) if d in store]
+    return life.week_stats({"days": recent})
+
+
+def brief_context(user_id, day, kind):
+    now = now_local()
+    tasks = load_tasks(user_id)
+    done_ids = {t["id"] for t in tasks if t.get("done")}
+    return {
+        "brief": kind,
+        "now": now.strftime("%A %H:%M"),
+        "today": [{"time": f"{i['start']}-{i['end']}", "what": i["title"], "kind": i["kind"],
+                   "area": i["area"], "status": i.get("status"), "tasks": i.get("tasks", [])}
+                  for i in day["items"]],
+        "work_list": [{"title": w["title"], "minutes": w["minutes"], "priority": w["priority"],
+                       "done": w["task_id"] in done_ids} for w in day.get("work_list", [])],
+        "overdue_tasks": [t["title"] for t in tasks if not t.get("done") and t.get("deadline")
+                          and t["deadline"] < now.date().isoformat()],
+        "last_7_days": recent_stats(user_id),
+        "latest_review_suggestions": [s["text"] for s in
+                                      ((load_reviews(user_id) or [{}])[-1].get("result") or {}).get("suggestions", [])],
+    }
+
+
+async def send_brief(context: ContextTypes.DEFAULT_TYPE):
+    user_id, kind = context.job.data
+    try:
+        now = now_local()
+        lf  = load_life(user_id)
+        day = get_day(user_id, now.date())
+        done_ids = done_task_ids(user_id)
+        kb = None
+        if kind == "morning":
+            text = "☀️ <b>Good morning!</b> Here's today:\n\n" + fmt_day(day, lf, "Today", done_ids=done_ids)
+        elif kind == "afternoon":
+            text = ("🌤 <b>Afternoon check-in</b>\n\n" + fmt_day(day, lf, "Rest of today", from_time=now.strftime("%H:%M"), done_ids=done_ids)
+                    + "\n\n<i>Tap what you've done so far:</i>")
+            kb = day_keyboard(day, user_id)
+        else:
+            tomorrow = get_day(user_id, now.date() + timedelta(days=1))
+            text = "🌙 <b>How did today go?</b> Tap each block: ✅ done · 🌓 partly · ❌ skipped"
+            if tomorrow:
+                text += "\n\n" + fmt_day(tomorrow, lf, "Tomorrow", done_ids=done_ids)
+            kb = day_keyboard(day, user_id)
+        note = await coach.brief_note(kind, brief_context(user_id, day, kind)) if ai_allowed(user_id) else None
+        if note:
+            text += "\n\n💬 " + esc(note)
+        await context.bot.send_message(chat_id=user_id, text=text, parse_mode="HTML", reply_markup=kb)
+    except Exception:
+        logger.exception("Brief %s failed for %s", kind, user_id)
+
+
+def schedule_user_jobs(job_queue, user_id):
+    for job in job_queue.jobs():
+        if job.name and job.name.startswith(f"u{user_id}:"):
+            job.schedule_removal()
+    lf = load_life(user_id)
+    if not lf.get("briefs_on"):
+        return
+    for kind, hm in lf["briefs"].items():
+        h, m = map(int, hm.split(":"))
+        job_queue.run_daily(send_brief, time=dtime(h, m, tzinfo=TZ), data=(user_id, kind),
+                            name=f"u{user_id}:brief:{kind}")
+    h, m = map(int, lf["review"]["time"].split(":"))
+    job_queue.run_daily(review_job, time=dtime(h, m, tzinfo=TZ), days=(ptb_day(lf["review"]["day"]),),
+                        data=user_id, name=f"u{user_id}:review")
+
+
+# ── weekly review ────────────────────────────────────────────────────────────
+
+def review_week_start(today):
+    """Monday of the week being reviewed: this week, or last week if it's Monday morning-ish."""
+    monday = today - timedelta(days=today.weekday())
+    return monday - timedelta(days=7) if today.weekday() == 0 else monday
+
+
+def build_review_items(user_id, monday):
+    lf    = load_life(user_id)
+    stats = life.week_stats({"days": week_days(user_id, monday)})
+    items = []
+    for k, a in lf["areas"].items():
+        s = stats.get(k, {})
+        items.append({"key": k, "label": f"{a['emoji']} {a['label']}",
+                      "stat": f"{s.get('done', 0)}/{s.get('planned', 0)}"})
+    for f in lf["fixed"]:
+        if f["area"] != "work":
+            s = stats.get(f["name"], {})
+            items.append({"key": f["name"], "label": f"🔁 {f['name']}",
+                          "stat": f"{s.get('done', 0)}/{s.get('planned', 0)}"})
+    items.append({"key": "work", "label": "💼 Work tasks", "stat": ""})
+    return items, stats
+
+
+def review_keyboard_v2(items, ratings):
+    rows = []
+    for n, it in enumerate(items):
+        mark = RATING_MARK.get(ratings.get(it["key"]), "")
+        label = f"{mark} {it['label']} {it['stat']}".strip()
+        rows.append([
+            InlineKeyboardButton(label[:28], callback_data="noop"),
+            InlineKeyboardButton("✅", callback_data=f"rw:{n}:worked"),
+            InlineKeyboardButton("🌓", callback_data=f"rw:{n}:partly"),
+            InlineKeyboardButton("❌", callback_data=f"rw:{n}:didnt"),
+        ])
+    rows.append([InlineKeyboardButton("Next →", callback_data="rw_done")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def start_review(bot, user_id, user_data):
+    monday = review_week_start(now_local().date())
+    items, _ = build_review_items(user_id, monday)
+    user_data["review2"] = {"week": monday.isoformat(), "items": items, "ratings": {}}
+    await bot.send_message(
+        chat_id=user_id,
+        text=("🧭 <b>Weekly review</b> — week of " + monday.strftime("%-d %b") + "\n\n"
+              "For each one: did it work for you this week? (numbers = blocks done/planned)\n"
+              "Skip any you don't care about, then tap <b>Next</b>."),
+        parse_mode="HTML",
+        reply_markup=review_keyboard_v2(items, {}),
+    )
+
+
+async def cmd_review(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    register_user(update.effective_user.id)
+    await start_review(context.bot, update.effective_user.id, context.user_data)
+
+
+async def review_job(context: ContextTypes.DEFAULT_TYPE):
+    user_id = context.job.data
+    try:
+        await start_review(context.bot, user_id, context.application.user_data[user_id])
+    except Exception:
+        logger.exception("Review prompt failed for %s", user_id)
+
+
+async def finish_review(message, user_id, user_data, reflection):
+    rv = user_data.pop("review2", None)
+    user_data.pop("awaiting", None)
+    if not rv:
+        await message.reply_text("That review has expired — send /review to start again.")
+        return
+    status = await message.reply_text("🧠 Thinking about your week…")
+    monday = date.fromisoformat(rv["week"])
+    lf     = load_life(user_id)
+    labels = {it["key"]: it["label"] for it in rv["items"]}
+    tasks  = load_tasks(user_id)
+    week_ids = {w["task_id"] for d in week_days(user_id, monday) for w in d.get("work_list", [])}
+    past = load_reviews(user_id)[-4:]
+    payload = {
+        "week_of": rv["week"],
+        "plan_stats": life.week_stats({"days": week_days(user_id, monday)}),
+        "my_ratings": {labels.get(k, k): v for k, v in rv["ratings"].items()},
+        "my_reflection": reflection or "",
+        "work_tasks_planned_this_week": [{"title": t["title"], "done": bool(t.get("done"))}
+                                         for t in tasks if t["id"] in week_ids],
+        "open_tasks": len([t for t in tasks if not t.get("done")]),
+        "past_reviews": [{"week_of": r["week"], "ratings": r.get("ratings"),
+                          "summary": (r.get("result") or {}).get("summary")} for r in past],
+        "settings": {"areas": lf["areas"], "fixed": lf["fixed"],
+                     "day_start": lf["day_start"], "day_end": lf["day_end"]},
+    }
+    allowed = ai_allowed(user_id)
+    result = await coach.weekly_review(payload) if allowed else None
+    reviews = load_reviews(user_id)
+    reviews.append({"week": rv["week"], "ratings": payload["my_ratings"], "reflection": reflection,
+                    "stats": payload["plan_stats"], "result": result, "applied": []})
+    save_reviews(user_id, reviews)
+
+    if not result:
+        await status.edit_text("Saved your review. " + (AI_DENIED if not allowed else
+                               "I couldn't reach Claude for suggestions right now — try /review again later."),
+                               reply_markup=InlineKeyboardMarkup(
+                                   [[InlineKeyboardButton("📅 Plan next week", callback_data="plan_next")]]))
+        return
+    lines = [f"🧭 <b>Your week</b>\n{esc(result['summary'])}"]
+    if result.get("wins"):
+        lines.append("🏆 <b>Wins</b>\n" + "\n".join(f"• {esc(w)}" for w in result["wins"]))
+    sugg = result.get("suggestions", [])
+    if sugg:
+        lines.append("💡 <b>Suggestions</b>\n" + "\n".join(f"{n}. {esc(s['text'])}" for n, s in enumerate(sugg, 1)))
+    rows = [[InlineKeyboardButton(f"Apply #{n}: {describe_change(s['change'], lf)}"[:60], callback_data=f"ap:{n}")]
+            for n, s in enumerate(sugg, 1) if s["change"]["type"] != "none" and s["change"]["area"] in lf["areas"]]
+    rows.append([InlineKeyboardButton("📅 Plan next week", callback_data="plan_next")])
+    await status.edit_text("\n\n".join(lines), parse_mode="HTML", reply_markup=InlineKeyboardMarkup(rows))
+
+
+def describe_change(ch, lf):
+    a = lf["areas"].get(ch["area"], {})
+    name = a.get("label", ch["area"])
+    if ch["type"] == "area_hours":
+        return f"{name} → {ch['number']:g}h/week"
+    if ch["type"] == "area_block":
+        return f"{name} → {int(ch['number'])} min blocks"
+    if ch["type"] == "area_when":
+        return f"{name} → {ch['when']}"
+    return ""
+
+
+async def apply_suggestion(query, user_id, n):
+    reviews = load_reviews(user_id)
+    if not reviews or not reviews[-1].get("result"):
+        await query.answer("Nothing to apply.", show_alert=True)
+        return
+    rec = reviews[-1]
+    if n in rec["applied"]:
+        await query.answer("Already applied.")
+        return
+    ch = rec["result"]["suggestions"][n - 1]["change"]
+    field = {"area_hours": "hours", "area_block": "block", "area_when": "when"}[ch["type"]]
+    value = ch["when"] if field == "when" else ch["number"]
+    lf = load_life(user_id)
+    try:
+        msg = apply_area_change(lf, ch["area"], field, value)
+    except ValueError as e:
+        await query.answer(str(e), show_alert=True)
+        return
+    save_life(user_id, lf)
+    rec["applied"].append(n)
+    save_reviews(user_id, reviews)
+    await query.answer(f"Applied: {msg}"[:190], show_alert=True)
+
+
+async def cmd_coach(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    register_user(user_id)
+    question = " ".join(context.args)[:MAX_QUESTION_CHARS]
+    if not question:
+        await update.message.reply_text(
+            "Ask me anything about your plan, habits or routines, e.g.\n"
+            "/coach I keep skipping exercise, what should I change?")
+        return
+    await coach_answer(update.message, user_id, question)
+
+
+async def coach_answer(message, user_id, question):
+    if not ai_allowed(user_id):
+        await message.reply_text(AI_DENIED)
+        return
+    status = await message.reply_text("🧠 …")
+    now = now_local()
+    lf = load_life(user_id)
+    ctx = {
+        "now": now.strftime("%A %Y-%m-%d %H:%M"),
+        "today": get_day(user_id, now.date()),
+        "last_7_days": recent_stats(user_id),
+        "settings": {"areas": lf["areas"], "fixed": lf["fixed"], "day_start": lf["day_start"], "day_end": lf["day_end"]},
+        "open_tasks": [t["title"] for t in load_tasks(user_id) if not t.get("done")][:30],
+        "latest_review": (load_reviews(user_id) or [None])[-1],
+    }
+    answer = await coach.ask(question, ctx)
+    await status.edit_text(answer or "I couldn't reach Claude right now — try again in a bit.")
+
+
+async def weekly_plan_job(context: ContextTypes.DEFAULT_TYPE):
+    """Sunday evening: plan next week for everyone and send it."""
+    for user_id in get_all_users():
+        try:
+            plan = make_plan(user_id, life.next_monday(now_local().date()))
+            await context.bot.send_message(chat_id=user_id, text="🗓️ <b>Sunday check-in!</b> Here's next week:",
+                                           parse_mode="HTML")
+            await reply_long(lambda *a, **kw: context.bot.send_message(user_id, *a, **kw),
+                             format_plan(user_id, plan))
+        except Exception as e:
+            logger.warning(f"Failed to send weekly plan to {user_id}: {e}")
+
+
+# ─── FAQ ──────────────────────────────────────────────────────────────────────
+
+def faq_menu():
+    return InlineKeyboardMarkup(faq.menu_rows(InlineKeyboardButton))
+
+
+def faq_back():
+    return InlineKeyboardMarkup([[InlineKeyboardButton("◀ All topics", callback_data="faq_menu")]])
+
+
+async def cmd_faq(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    key = faq.find(context.args[0]) if context.args else None
+    if key:
+        await update.message.reply_text(faq.page(key), parse_mode="HTML", reply_markup=faq_back())
+    else:
+        await update.message.reply_text(faq.INTRO, parse_mode="HTML", reply_markup=faq_menu())
+
+
 # ─── ERROR HANDLER ────────────────────────────────────────────────────────────
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
@@ -1253,24 +1939,6 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ─── SUNDAY AUTO-NOTIFY ───────────────────────────────────────────────────────
-
-async def sunday_notify(context: ContextTypes.DEFAULT_TYPE):
-    for user_id in get_all_users():
-        try:
-            schedule = generate_weekly_schedule(user_id)
-            save_schedule(user_id, schedule)
-            await context.bot.send_message(
-                chat_id=user_id,
-                text="🗓️ *Sunday check-in!* Here's your plan for next week:",
-                parse_mode="Markdown",
-            )
-            await send_schedule(
-                lambda *a, **kw: context.bot.send_message(chat_id=user_id, *a, **kw),
-                schedule, user_id,
-            )
-        except Exception as e:
-            logger.warning(f"Failed to notify user {user_id}: {e}")
-
 
 # ─── MIGRATE LEGACY DATA ──────────────────────────────────────────────────────
 
@@ -1309,24 +1977,45 @@ def main():
     app.add_handler(CommandHandler("event",     cmd_event))
     app.add_handler(CommandHandler("events",    cmd_events))
     app.add_handler(CommandHandler("delevent",  cmd_delevent))
+    app.add_handler(CommandHandler("faq",       cmd_faq))
+    app.add_handler(CommandHandler("help",      cmd_faq))
+    app.add_handler(CommandHandler("plan",      cmd_plan))
+    app.add_handler(CommandHandler("today",     cmd_today))
+    app.add_handler(CommandHandler("now",       cmd_now))
+    app.add_handler(CommandHandler("areas",     cmd_areas))
+    app.add_handler(CommandHandler("area",      cmd_area))
+    app.add_handler(CommandHandler("fixed",     cmd_fixed))
+    app.add_handler(CommandHandler("briefs",    cmd_briefs))
+    app.add_handler(CommandHandler("review",    cmd_review))
+    app.add_handler(CommandHandler("coach",     cmd_coach))
     app.add_handler(CallbackQueryHandler(handle_callback))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
+    app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_voice))
     app.add_error_handler(error_handler)
 
-    cfg = load_config(0)  # default config for sunday notify hour
     app.job_queue.run_daily(
-        sunday_notify,
-        time=dtime(DEFAULT_CONFIG["sunday_notify_hour"], 0),
-        days=(6,),
+        weekly_plan_job,
+        time=dtime(DEFAULT_CONFIG["sunday_notify_hour"], 0, tzinfo=TZ),
+        days=(ptb_day(6),),   # PTB counts days from Sunday=0
+        name="weekly_plan",
     )
 
     async def post_init(app):
+        for uid in get_all_users():
+            schedule_user_jobs(app.job_queue, uid)
         await app.bot.set_my_commands([
-            ("start",    "Start the bot / show help"),
+            ("faq",      "❓ How everything works: add, change, remove"),
+            ("today",    "Today's plan — tap to tick things off"),
+            ("now",      "What should I do right now?"),
+            ("plan",     "Plan the week (add 'next' for next week)"),
             ("list",     "View all your tasks"),
-            ("schedule", "Preview next week's plan"),
-            ("setup",    "View your weekly template"),
-            ("set",      "Change a template setting"),
+            ("review",   "Weekly review + Claude's suggestions"),
+            ("coach",    "Ask Claude about habits, routines, schedule"),
+            ("areas",    "Life areas and weekly targets"),
+            ("fixed",    "Fixed blocks: work hours, routines"),
+            ("briefs",   "Morning/afternoon/evening briefs"),
+            ("setup",    "View all your settings"),
+            ("set",      "Change day start/end, buffer"),
             ("priority", "Change task priority"),
             ("duration", "Change task duration"),
             ("category", "Change task category"),
