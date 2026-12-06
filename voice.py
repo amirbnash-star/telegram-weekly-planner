@@ -112,3 +112,56 @@ def split_tasks(text):
             continue
         tasks.append(piece[0].upper() + piece[1:])
     return tasks
+
+
+# ─── "done 2 and 5": completing tasks by their /list numbers ──────────────────
+
+_NUMBER_WORDS = {w: n for n, w in enumerate(
+    "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen "
+    "fifteen sixteen seventeen eighteen nineteen twenty".split())}
+_NUMBER_WORDS.update({"to": None, "too": None, "for": None})   # never numbers here: too ambiguous
+_TENS = {"twenty": 20, "thirty": 30, "forty": 40, "fifty": 50}
+
+_DONE_TRIGGER = re.compile(
+    r"\b(done|did|complete|completed|finished|finish|tick(?:ed)?(?: off)?|check(?:ed)? off|cross(?:ed)? off|mark)\b",
+    re.IGNORECASE,
+)
+# Words that can sit around the numbers in a completion command.
+_DONE_FILLER = set("""
+done did complete completed finished finish tick ticked off check checked cross crossed mark marked
+task tasks number numbers no and the i i've ive we have has had is are were was already both all
+as them it now just also so okay ok please yes yeah right well um uh er been got with of
+""".split())
+
+
+def _tokens(text):
+    return re.findall(r"[a-z]+(?:'[a-z]+)?|\d+", text.lower())
+
+
+def parse_done_numbers(text):
+    """List of /list numbers if the text says those tasks are done, else None.
+
+    Only a short command counts: a completion word, numbers, and filler words.
+    Anything else ("finish the report by 5") is treated as a new task.
+    """
+    if not _DONE_TRIGGER.search(text):
+        return None
+    numbers, i = [], 0
+    toks = _tokens(text)
+    while i < len(toks):
+        t = toks[i]
+        if t.isdigit():
+            numbers.append(int(t))
+        elif t in _TENS:
+            n = _TENS[t]
+            if i + 1 < len(toks) and (_NUMBER_WORDS.get(toks[i + 1]) or 0) in range(1, 10):
+                n += _NUMBER_WORDS[toks[i + 1]]
+                i += 1
+            numbers.append(n)
+        elif _NUMBER_WORDS.get(t) is not None:
+            numbers.append(_NUMBER_WORDS[t])
+        elif t not in _DONE_FILLER:
+            return None          # a content word: this is a task, not a command
+        i += 1
+    numbers = [n for n in dict.fromkeys(numbers) if n > 0]
+    return numbers or None

@@ -74,6 +74,7 @@ areas (partner time, family, exercise, side project, down time) and routines
 | Command | What it does |
 |---|---|
 | send text or a 🎙️ voice note | Adds tasks (a voice note can hold several) |
+| say or type “done 2 and 5” | Marks those /list numbers complete after you confirm; they move to ✅ Completed and leave your schedule |
 | `/today` | Today's plan. Tap a block to mark ✅ done · 🌓 partly · ❌ skipped |
 | `/now` | What to do right now, and what's next |
 | `/briefs on` | Morning, afternoon and evening check-ins, each with a short note from Claude |
@@ -120,7 +121,7 @@ Re-planning in the middle of a day keeps whatever you've already marked.
 
 ## Task commands
 
-`/list` · `/done <n>` · `/delete <n>` · `/clear` · `/priority <n> high|medium|low` ·
+`/list` (to do, then completed) · `/done <n> [n…]` · `/delete <n>` · `/clear` · `/priority <n> high|medium|low` ·
 `/duration <n> <min>` · `/category <n> deep|review|planning|calls|admin|personal|side` ·
 `/deadline <n> YYYY-MM-DD` · `/depends <n> <other>` · `/event <day> HH:MM HH:MM <title>` ·
 `/events` · `/delevent <n>` · `/endweek`

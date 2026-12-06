@@ -362,6 +362,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif context.user_data.get("awaiting") == "reflection":
         await finish_review(update.message, update.effective_user.id, context.user_data,
                             update.message.text.strip())
+    elif (nums := voice.parse_done_numbers(update.message.text)) and await offer_done(
+            update.message.reply_text, update.effective_user.id, context, nums, update.message.text.strip()):
+        pass
     else:
         await _add_task(update, update.message.text.strip())
 
@@ -494,6 +497,61 @@ def voice_keyboard(n):
     return InlineKeyboardMarkup(rows)
 
 
+def complete_tasks(user_id, task_ids):
+    """Mark tasks done and take them out of today's remaining and future plan."""
+    task_ids = set(task_ids)
+    tasks = load_tasks(user_id)
+    for t in tasks:
+        if t["id"] in task_ids:
+            t["done"] = True
+    save_tasks(user_id, tasks)
+    now = now_local()
+    today, hm = now.date().isoformat(), now.strftime("%H:%M")
+    store = load_days(user_id)
+    changed = False
+    for iso, day in store.items():
+        if iso < today:
+            continue
+        keep = [i for i in day["items"]
+                if not (i.get("task_id") in task_ids and (iso > today or i["start"] > hm))]
+        if iso > today:   # today's work list keeps them, shown as ✅
+            wl = [w for w in day.get("work_list", []) if w["task_id"] not in task_ids]
+            if len(wl) != len(day.get("work_list", [])):
+                day["work_list"], changed = wl, True
+        if len(keep) != len(day["items"]):
+            day["items"], changed = keep, True
+    if changed:
+        save_days(user_id, store)
+
+
+def done_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("✅ Yes, mark done", callback_data="vd:yes")],
+        [InlineKeyboardButton("➕ No — add it as a task", callback_data="vd:add"),
+         InlineKeyboardButton("❌ Cancel", callback_data="vd:no")],
+    ])
+
+
+async def offer_done(reply_fn, user_id, context, numbers, text):
+    """Ask to confirm completing tasks by their /list numbers."""
+    tasks = load_tasks(user_id)
+    found, missing = [], []
+    for n in numbers:
+        (found if 1 <= n <= len(tasks) else missing).append(n)
+    if not found:
+        await reply_fn(f"There's no task number {', '.join(map(str, missing))} — /list shows the numbers.")
+        return True
+    lines = []
+    for n in found:
+        t = tasks[n - 1]
+        lines.append(f"{n}. {t['title']}" + ("  (already done)" if t.get("done") else ""))
+    note = f"\n\nNo task number {', '.join(map(str, missing))} — check /list." if missing else ""
+    context.user_data["voice_done"] = {"ids": [tasks[n - 1]["id"] for n in found], "text": text}
+    await reply_fn(f"Mark {'these' if len(found) > 1 else 'this'} as done?\n\n" + "\n".join(lines) + note,
+                   reply_markup=done_keyboard())
+    return True
+
+
 _transcribe_lock = asyncio.Semaphore(1)   # one transcription at a time on this machine
 _voice_times     = defaultdict(list)      # user_id → recent voice-note timestamps
 
@@ -535,6 +593,10 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await finish_review(msg, update.effective_user.id, context.user_data, text)
         return
 
+    numbers = voice.parse_done_numbers(text)
+    if numbers and await offer_done(status.edit_text, update.effective_user.id, context, numbers, text):
+        return
+
     tasks = voice.split_tasks(text)
     if not tasks:
         await status.edit_text("🤷 I couldn't hear any tasks in that. Try again?")
@@ -573,8 +635,14 @@ async def cmd_list(update: Update, context: ContextTypes.DEFAULT_TYPE):
     today      = datetime.now().date()
     pending_ids = {t["id"] for t in tasks if not t.get("done")}
     id_to_title = {t["id"]: t["title"] for t in tasks}
-    lines = ["📋 *Your Tasks:*\n"]
-    for i, t in enumerate(tasks, 1):
+    lines = ["📋 *To do:*\n"]
+    order = [(i, t) for i, t in enumerate(tasks, 1) if not t.get("done")]
+    done  = [(i, t) for i, t in enumerate(tasks, 1) if t.get("done")]
+    if not order:
+        lines.append("_Nothing left — nice!_")
+    for n, (i, t) in enumerate(order + done):
+        if done and n == len(order):
+            lines.append("\n✅ *Completed:*\n")
         status  = "✅" if t["done"] else "⬜"
         pri     = PRIORITY_EMOJI.get(t.get("priority", "medium"), "🟡")
         cat     = CATEGORIES.get(t.get("category", "deep"), {}).get("emoji", "💼")
@@ -602,6 +670,8 @@ async def cmd_list(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         lines.append(line)
 
+    if order:
+        lines.append("\n_Finished something? Say 🎙️ “done 2 and 5” or send_ `/done 2 5`")
     text = "\n".join(lines)
     if len(text) <= 4096:
         await update.message.reply_text(text, parse_mode="Markdown")
@@ -687,17 +757,18 @@ async def cmd_duration(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_done(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     register_user(user_id)
-    if not context.args:
-        await update.message.reply_text("Usage: /done 2")
-        return
     try:
-        idx   = int(context.args[0]) - 1
-        tasks = load_tasks(user_id)
-        tasks[idx]["done"] = True
-        save_tasks(user_id, tasks)
-        await update.message.reply_text(f"✅ Marked task {idx + 1} as done!")
-    except (ValueError, IndexError):
-        await update.message.reply_text("⚠️ Invalid task number. Use /list to see numbers.")
+        numbers = [int(a.strip(",")) for a in context.args]
+    except ValueError:
+        numbers = []
+    tasks = load_tasks(user_id)
+    if not numbers or any(not 1 <= n <= len(tasks) for n in numbers):
+        await update.message.reply_text("Usage: /done 2  or  /done 2 5 7  (numbers from /list)\n"
+                                        "Or just say it: 🎙️ “done 2 and 5”.")
+        return
+    complete_tasks(user_id, [tasks[n - 1]["id"] for n in numbers])
+    names = "\n".join(f"  ✅ {n}. {tasks[n - 1]['title']}" for n in numbers)
+    await update.message.reply_text(f"🎉 Done and off your schedule:\n{names}")
 
 
 async def cmd_delete(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -942,6 +1013,27 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == "noop":
         pass
 
+    elif data.startswith("vd:"):
+        pending = context.user_data.pop("voice_done", None)
+        if not pending:
+            await query.edit_message_text("That has expired — say it again, or use /done.")
+            return
+        choice = data.split(":")[1]
+        if choice == "yes":
+            complete_tasks(user_id, pending["ids"])
+            titles = [t["title"] for t in load_tasks(user_id) if t["id"] in set(pending["ids"])]
+            await query.edit_message_text(
+                "🎉 Done and off your schedule:\n" + "\n".join(f"  ✅ {t}" for t in titles)
+                + "\n\n/list to see what's left.")
+        elif choice == "add":
+            await query.edit_message_reply_markup(reply_markup=None)
+            task_id = _create_task(user_id, pending["text"])
+            await query.message.reply_text(
+                f"✅ *{pending['text']}* added!\n\nWhat's the priority?",
+                parse_mode="Markdown", reply_markup=priority_keyboard(task_id))
+        else:
+            await query.edit_message_text("Cancelled — nothing changed.")
+
     elif data == "faq_menu":
         await query.edit_message_text(faq.INTRO, parse_mode="HTML", reply_markup=faq_menu())
 
@@ -967,10 +1059,12 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data.startswith("wl:"):
         _, iso, task_id = data.split(":", 2)
         tasks = load_tasks(user_id)
-        for t in tasks:
-            if t["id"] == int(task_id):
-                t["done"] = not t.get("done")
-        save_tasks(user_id, tasks)
+        t = next((t for t in tasks if t["id"] == int(task_id)), None)
+        if t and not t.get("done"):
+            complete_tasks(user_id, [t["id"]])
+        elif t:
+            t["done"] = False
+            save_tasks(user_id, tasks)
         day = load_days(user_id).get(iso)
         if day:
             await query.edit_message_reply_markup(reply_markup=day_keyboard(day, user_id))

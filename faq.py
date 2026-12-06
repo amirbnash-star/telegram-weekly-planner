@@ -18,13 +18,16 @@ Then 3 quick taps for each task:
    🛠 Side project → attached to your side-project time
 
 <b>Also:</b> <code>/add Buy milk</code> works the same as typing.
-Tip: start voice notes with the action — “call…”, “book…”, “finish…”."""),
+Tip: start voice notes with the action — “call…”, “book…”, “finish…”.
+Finished tasks? Say <i>“done 2 and 5”</i> — see <b>✏️ Change / remove tasks</b>."""),
 
     ("edit", "✏️ Change / remove tasks", """<b>✏️ Changing and removing tasks</b>
 
 First send /list — every task has a <b>number</b>. Use that number below.
 
-<b>Finish:</b> <code>/done 3</code> (or tick it in /today)
+<b>Finish:</b> 🎙️ say <i>“done 2 and 5”</i>, <i>“I finished three and seven”</i> or <i>“tick off 4”</i>
+  — or type the same, or <code>/done 2 5</code>, or tick it in /today.
+  You'll see the task names to confirm. Finished tasks move to <b>✅ Completed</b> in /list and come off your schedule.
 <b>Delete:</b> <code>/delete 3</code>
 <b>Clear all finished:</b> /clear
 <b>Rename:</b> delete it and add it again
