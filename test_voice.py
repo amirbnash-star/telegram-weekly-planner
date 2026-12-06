@@ -65,3 +65,21 @@ def test_load_audio_rejects_non_audio(tmp_path):
     bad.write_bytes(b"not audio at all" * 100)
     with pytest.raises(Exception):
         load_audio(str(bad), max_seconds=3)
+
+
+def test_done_numbers_recognised():
+    from voice import parse_done_numbers as p
+    assert p("Done 2 and 5") == [2, 5]
+    assert p("I finished three and seven.") == [3, 7]
+    assert p("Tick off number 4") == [4]
+    assert p("Mark 3, 4 and 12 as complete") == [3, 4, 12]
+    assert p("Tasks one and two are done") == [1, 2]
+    assert p("I've completed task twenty") == [20]
+
+
+def test_done_numbers_ignore_normal_tasks():
+    from voice import parse_done_numbers as p
+    assert p("Finish the report by 5") is None
+    assert p("Call the bank and email the landlord") is None
+    assert p("Done") is None
+    assert p("Book 2 tickets for the show") is None
