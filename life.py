@@ -1,0 +1,327 @@
+"""Whole-life weekly planner (pure functions, no Telegram, no I/O).
+
+A plan is built in this order:
+  1. Fixed blocks (work hours, routines) and one-off events are pinned first.
+  2. Life areas (partner, family, exercise, side project, down time) get their
+     weekly hours as blocks, placed in each area's preferred part of the day.
+  3. Personal tasks go into free time; side-project tasks are attached to the
+     side-project blocks.
+  4. Work tasks are not time-slotted: each work day gets a short "work list"
+     to pick from on demand during work hours.
+Every block keeps a buffer after the previous one (ADHD-friendly transitions).
+"""
+
+import copy
+import math
+from collections import defaultdict
+from datetime import timedelta
+
+ALL_DAYS = [0, 1, 2, 3, 4, 5, 6]
+DAY_ABBR = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+
+DEFAULT_LIFE = {
+    "day_start": "07:00",
+    "day_end":   "23:00",
+    "buffer":    10,          # minutes kept free after each block
+    "fixed": [
+        {"name": "Morning routine", "area": "routine", "days": ALL_DAYS,        "start": "07:00", "end": "07:30"},
+        {"name": "Work",            "area": "work",    "days": [0, 1, 2, 3, 4], "start": "08:30", "end": "16:30"},
+        {"name": "Wind down — screens off", "area": "routine", "days": ALL_DAYS, "start": "22:30", "end": "23:00"},
+    ],
+    # Placement order matters: earlier areas get first pick of the time.
+    "areas": {
+        "partner":  {"label": "Partner time", "emoji": "❤️", "hours": 6, "block": 120, "when": "evening"},
+        "family":   {"label": "Family time",     "emoji": "👨‍👩‍👧", "hours": 4, "block": 120, "when": "weekend"},
+        "exercise": {"label": "Exercise",        "emoji": "🏃", "hours": 3, "block": 45,  "when": "afternoon"},
+        "side":     {"label": "Side project",    "emoji": "🛠", "hours": 5, "block": 90,  "when": "evening"},
+        "downtime": {"label": "Down time",       "emoji": "🛋", "hours": 6, "block": 60,  "when": "any"},
+    },
+    "briefs": {"morning": "07:30", "afternoon": "13:00", "evening": "21:00"},
+    "review": {"day": 6, "time": "18:00"},  # Sunday 18:00
+}
+
+# Parts of the day an area can prefer, as (start, end) minutes after midnight.
+WHEN_RANGES = {
+    "morning":   (0, 12 * 60),
+    "afternoon": (12 * 60, 18 * 60),
+    "evening":   (18 * 60, 24 * 60),
+    "any":       (0, 24 * 60),
+    "weekend":   (10 * 60, 20 * 60),
+}
+WHEN_CHOICES = list(WHEN_RANGES)
+PERSONAL_PREFERRED = object()   # marker: after work on weekdays, daytime at weekends
+
+WORK_CATEGORIES = {"deep", "review", "planning", "calls", "admin"}
+WORK_LIST_LOAD  = 0.7   # fill work lists to 70% of work hours: meetings and interruptions happen
+
+
+def merge_life(saved):
+    """Defaults + whatever the user saved (saved wins, unknown keys kept)."""
+    life = copy.deepcopy(DEFAULT_LIFE)
+    if saved:
+        for k, v in saved.items():
+            life[k] = copy.deepcopy(v)
+    return life
+
+
+def to_min(hhmm):
+    h, m = map(int, hhmm.split(":"))
+    return h * 60 + m
+
+
+def to_hhmm(minutes):
+    return f"{minutes // 60:02d}:{minutes % 60:02d}"
+
+
+def parse_days(text):
+    """'weekdays' / 'weekend' / 'daily' / 'mon-fri' / 'mon,wed,fri' → sorted day numbers."""
+    t = text.lower().strip()
+    if t in ("daily", "everyday", "all"):
+        return ALL_DAYS[:]
+    if t == "weekdays":
+        return [0, 1, 2, 3, 4]
+    if t in ("weekend", "weekends"):
+        return [5, 6]
+    abbr = [d.lower() for d in DAY_ABBR]
+    days = set()
+    for part in t.split(","):
+        part = part.strip()[:7]
+        if "-" in part:
+            a, b = (p.strip()[:3] for p in part.split("-", 1))
+            i, j = abbr.index(a), abbr.index(b)
+            k = i
+            while True:
+                days.add(k)
+                if k == j:
+                    break
+                k = (k + 1) % 7
+        else:
+            days.add(abbr.index(part[:3]))
+    return sorted(days)
+
+
+def fmt_days(days):
+    days = sorted(days)
+    if days == ALL_DAYS:
+        return "daily"
+    if days == [0, 1, 2, 3, 4]:
+        return "weekdays"
+    if days == [5, 6]:
+        return "weekend"
+    return ",".join(DAY_ABBR[d] for d in days)
+
+
+# ─── free-time bookkeeping ──────────────────────────────────────────────────
+
+class Day:
+    def __init__(self, day_date, life):
+        self.date  = day_date
+        self.start = to_min(life["day_start"])
+        self.end   = to_min(life["day_end"])
+        self.buf   = life.get("buffer", 10)
+        self.items = []    # dicts with start/end in minutes while planning
+        self.busy  = []    # (start, end) minutes
+
+    def block(self, start, end):
+        self.busy.append((start, end))
+        self.busy.sort()
+
+    def free_windows(self, not_before=0):
+        """Free (start, end) windows; a buffer is kept after every busy block."""
+        cursor = max(self.start, not_before)
+        out = []
+        for s, e in self.busy:
+            if s > cursor:
+                out.append((cursor, s))
+            cursor = max(cursor, e + self.buf)
+        if cursor < self.end:
+            out.append((cursor, self.end))
+        return [(s, e) for s, e in out if e > s]
+
+    def find_slot(self, minutes, rng=(0, 24 * 60), not_before=0):
+        lo, hi = rng
+        for s, e in self.free_windows(not_before):
+            s2, e2 = max(s, lo), min(e, hi)
+            if e2 - s2 >= minutes:
+                return s2
+        return None
+
+    def minutes_planned(self):
+        return sum(i["_end"] - i["_start"] for i in self.items if i["kind"] != "fixed")
+
+
+def _area_day_order(days, area_key, area, counts):
+    """Days to try for the next block of an area: preferred, least-used first."""
+    def key(d):
+        weekend_pref = 0
+        if area["when"] == "weekend":
+            weekend_pref = 0 if d.date.weekday() >= 5 else 1
+        return (weekend_pref, counts[(area_key, d.date)], d.minutes_planned(), d.date)
+    return sorted(days, key=key)
+
+
+def build_plan(start_date, life, tasks, events, now=None, n_days=7):
+    """Return a plan dict for n_days starting at start_date.
+
+    tasks:  task dicts (id, title, done, priority, duration_minutes, category, deadline)
+    events: one-off events (date YYYY-MM-DD, start, end, title)
+    now:    datetime; blocks on start_date are not placed before it.
+    """
+    days = [Day(start_date + timedelta(days=i), life) for i in range(n_days)]
+    not_before = {}
+    if now and now.date() == start_date:
+        not_before[start_date] = now.hour * 60 + now.minute
+
+    # 1. fixed blocks + events
+    for d in days:
+        for f in life["fixed"]:
+            if d.date.weekday() in f["days"]:
+                s, e = to_min(f["start"]), to_min(f["end"])
+                d.block(s, e)
+                d.items.append({"kind": "fixed", "area": f["area"], "title": f["name"], "_start": s, "_end": e})
+        for ev in events:
+            if ev["date"] == d.date.isoformat():
+                s, e = to_min(ev["start"]), to_min(ev["end"])
+                d.block(s, e)
+                d.items.append({"kind": "event", "area": "event", "title": ev["title"], "_start": s, "_end": e})
+
+    overflow = []
+
+    # 2. life areas
+    counts = defaultdict(int)
+    for key, area in life["areas"].items():
+        block = max(15, int(area["block"]))
+        total = int(round(area["hours"] * 60))
+        n_blocks = math.ceil(total / block) if total > 0 else 0
+        rng = WHEN_RANGES.get(area["when"], WHEN_RANGES["any"])
+        for _ in range(n_blocks):
+            placed = False
+            for d in _area_day_order(days, key, area, counts):
+                nb = not_before.get(d.date, 0)
+                if counts[(key, d.date)] >= 2:      # at most 2 blocks of an area per day
+                    continue
+                slot = d.find_slot(block, rng, nb)
+                if slot is None and area["when"] != "weekend":
+                    continue
+                if slot is None:
+                    slot = d.find_slot(block, WHEN_RANGES["any"], nb)
+                    if slot is None:
+                        continue
+                d.block(slot, slot + block)
+                d.items.append({"kind": "area", "area": key, "title": area["label"],
+                                "_start": slot, "_end": slot + block, "tasks": []})
+                counts[(key, d.date)] += 1
+                placed = True
+                break
+            if not placed:
+                overflow.append(f"{area['label']} ({block} min block)")
+
+    pending = [t for t in tasks if not t.get("done")]
+    pending.sort(key=_task_sort_key)
+
+    # 3a. side-project tasks ride on side-project blocks
+    side_blocks = [i for d in days for i in sorted(d.items, key=lambda i: i["_start"])
+                   if i.get("area") == "side" and i["kind"] == "area"]
+    side_tasks = [t for t in pending if t.get("category") == "side"]
+    bi = 0
+    for t in side_tasks:
+        if not side_blocks:
+            overflow.append(t["title"])
+            continue
+        side_blocks[bi % len(side_blocks)]["tasks"].append(t["title"])
+        bi += 1
+
+    # 3b. personal tasks into free time (outside work), spread across days
+    for t in (t for t in pending if t.get("category") == "personal"):
+        mins = max(15, int(t.get("duration_minutes", 60)))
+        placed = False
+        # prefer after-work evenings and weekend daytime over pre-work gaps
+        options = [(d, rng) for rng in (PERSONAL_PREFERRED, WHEN_RANGES["any"])
+                   for d in sorted(days, key=lambda d: (d.minutes_planned(), d.date))]
+        for d, rng in options:
+            if rng is PERSONAL_PREFERRED:
+                rng = WHEN_RANGES["weekend"] if d.date.weekday() >= 5 else (17 * 60, 24 * 60)
+            slot = d.find_slot(mins, rng, not_before.get(d.date, 0))
+            if slot is not None:
+                d.block(slot, slot + mins)
+                d.items.append({"kind": "task", "area": "personal", "title": t["title"],
+                                "task_id": t["id"], "_start": slot, "_end": slot + mins})
+                placed = True
+                break
+        if not placed:
+            overflow.append(t["title"])
+
+    # 4. work lists
+    work_cap = {}
+    for d in days:
+        mins = sum(i["_end"] - i["_start"] for i in d.items if i["kind"] == "fixed" and i["area"] == "work")
+        if d.date in not_before:
+            end = max((i["_end"] for i in d.items if i["kind"] == "fixed" and i["area"] == "work"), default=0)
+            mins = min(mins, max(0, end - not_before[d.date]))
+        if mins > 0:
+            work_cap[d.date] = int(mins * WORK_LIST_LOAD)
+    work_lists = defaultdict(list)
+    load = defaultdict(int)
+    for t in (t for t in pending if t.get("category", "deep") in WORK_CATEGORIES):
+        mins = int(t.get("duration_minutes", 90))
+        fits = [dt for dt in sorted(work_cap) if load[dt] + mins <= work_cap[dt]]
+        if not fits:
+            overflow.append(t["title"])
+            continue
+        dt = fits[0]                       # earliest day with room: urgent work first
+        load[dt] += mins
+        work_lists[dt].append({"task_id": t["id"], "title": t["title"], "minutes": mins,
+                               "priority": t.get("priority", "medium")})
+
+    # assemble
+    plan_days = []
+    for di, d in enumerate(days):
+        items = sorted(d.items, key=lambda i: i["_start"])
+        out = []
+        for n, i in enumerate(items):
+            item = {k: v for k, v in i.items() if not k.startswith("_")}
+            item.update({"id": f"{di}.{n}", "start": to_hhmm(i["_start"]),
+                         "end": to_hhmm(i["_end"]), "status": None})
+            out.append(item)
+        plan_days.append({"date": d.date.isoformat(), "items": out,
+                          "work_list": work_lists.get(d.date, [])})
+    return {"start": start_date.isoformat(), "days": plan_days, "overflow": overflow}
+
+
+def _task_sort_key(t):
+    pri = {"high": 0, "medium": 1, "low": 2}.get(t.get("priority", "medium"), 1)
+    dl = t.get("deadline") or "9999-12-31"
+    return (dl, pri, t.get("id", 0))
+
+
+# ─── reading a plan ─────────────────────────────────────────────────────────
+
+def plan_day(plan, day):
+    if not plan or "days" not in plan:
+        return None
+    iso = day.isoformat()
+    return next((d for d in plan["days"] if d["date"] == iso), None)
+
+
+def week_stats(plan):
+    """Planned vs done minutes and blocks per area/routine, for reviews and coaching."""
+    stats = defaultdict(lambda: {"planned": 0, "done": 0, "partial": 0, "skipped": 0, "minutes": 0})
+    if not plan or "days" not in plan:
+        return {}
+    for d in plan["days"]:
+        for i in d["items"]:
+            if i["kind"] == "fixed" and i["area"] == "work":
+                continue
+            key = i["title"] if i["kind"] == "fixed" else i["area"]
+            if i["kind"] in ("event", "task"):
+                key = i["kind"]
+            s = stats[key]
+            s["planned"] += 1
+            s["minutes"] += to_min(i["end"]) - to_min(i["start"])
+            if i.get("status") in ("done", "partial", "skipped"):
+                s[i["status"]] += 1
+    return dict(stats)
+
+
+def next_monday(today):
+    return today + timedelta(days=(7 - today.weekday()) % 7 or 7)

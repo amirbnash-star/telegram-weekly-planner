@@ -1,1 +1,4 @@
 python-telegram-bot[job-queue]>=22.0
+faster-whisper>=1.2
+av<19  # faster-whisper 1.2 passes an arg PyAV 19 removed
+anthropic>=2.17
