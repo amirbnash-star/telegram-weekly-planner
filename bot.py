@@ -18,6 +18,7 @@ from zoneinfo import ZoneInfo
 import coach
 import faq
 import life
+import understand
 import voice
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
@@ -66,6 +67,7 @@ VOICE_PER_HOUR    = 20                  # voice notes per user per hour
 # Claude costs money: only these Telegram user IDs get it, up to a daily number of calls.
 AI_USERS       = {int(x) for x in os.environ.get("AI_USERS", "").replace(" ", "").split(",") if x}
 AI_DAILY_LIMIT = int(os.environ.get("AI_DAILY_LIMIT", "25"))
+AI_PARSE_DAILY_LIMIT = int(os.environ.get("AI_PARSE_DAILY_LIMIT", "80"))   # voice notes understood by Claude
 MAX_QUESTION_CHARS = 500
 # ──────────────────────────────────────────────────────────────────────────────
 
@@ -76,6 +78,7 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 # httpx logs every request URL at INFO, and Telegram URLs contain the bot token
 logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpx2").setLevel(logging.WARNING)
 
 
 # ─── PERSISTENCE ──────────────────────────────────────────────────────────────
@@ -262,8 +265,11 @@ OB_QUESTIONS = {
 
 HELP_TEXT = (
     "👋 <b>Your ADHD-friendly week planner</b>\n\n"
-    "<b>Add tasks:</b> send any message, or hold 🎙️ and say them — "
-    "\"call the bank, email the landlord and finish the report\" becomes 3 tasks.\n\n"
+    "🎙️ <b>Just talk.</b> Hold the mic and say what you need to do — "
+    "\"call the bank tomorrow at 10, it's urgent, and book a haircut Saturday\". "
+    "I add the tasks, ask what's missing (answer by voice or a tap), and plan your week. "
+    "Say \"done 2\", \"move 3 to Friday\", \"show my list\" or \"what now\" too. "
+    "Typing works the same.\n\n"
     "<b>Every day</b>\n"
     "/today — today's plan, tap to tick things off\n"
     "/now — what to do right now, and what's next\n"
@@ -352,7 +358,7 @@ async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
         await update.message.reply_text("Usage: /add Review client proposal")
         return
-    await _add_task(update, " ".join(context.args))
+    await _add_task(update, context, " ".join(context.args))
 
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -362,11 +368,8 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif context.user_data.get("awaiting") == "reflection":
         await finish_review(update.message, update.effective_user.id, context.user_data,
                             update.message.text.strip())
-    elif (nums := voice.parse_done_numbers(update.message.text)) and await offer_done(
-            update.message.reply_text, update.effective_user.id, context, nums, update.message.text.strip()):
-        pass
     else:
-        await _add_task(update, update.message.text.strip())
+        await process_input(update, context, update.message.text)
 
 
 async def handle_onboarding_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -465,27 +468,9 @@ async def handle_onboarding_input(update: Update, context: ContextTypes.DEFAULT_
     await update.message.reply_text(OB_QUESTIONS[ob["step"]], parse_mode="Markdown")
 
 
-def _create_task(user_id, title):
-    register_user(user_id)
-    tasks   = load_tasks(user_id)
-    task_id = max((t["id"] for t in tasks), default=0) + 1
-    tasks.append({
-        "id": task_id, "title": title, "done": False,
-        "priority": "medium", "duration_minutes": 90,
-        "category": "deep", "created": datetime.now().isoformat(),
-        "deadline": None, "depends_on": [],
-    })
-    save_tasks(user_id, tasks)
-    return task_id
-
-
-async def _add_task(update: Update, title: str):
-    task_id = _create_task(update.effective_user.id, title)
-    await update.message.reply_text(
-        f"✅ *{title}* added!\n\nWhat's the priority?",
-        parse_mode="Markdown",
-        reply_markup=priority_keyboard(task_id),
-    )
+async def _add_task(update: Update, context, title: str):
+    """/add: the text is the title as typed; details are asked as follow-ups."""
+    await run_actions(update, context, [{"type": "add_task", "title": title[:200]}], title)
 
 
 def voice_keyboard(n):
@@ -495,61 +480,6 @@ def voice_keyboard(n):
         rows.append([InlineKeyboardButton("📝 Keep as one task", callback_data="vc:one")])
     rows.append([InlineKeyboardButton("❌ Cancel", callback_data="vc:no")])
     return InlineKeyboardMarkup(rows)
-
-
-def complete_tasks(user_id, task_ids):
-    """Mark tasks done and take them out of today's remaining and future plan."""
-    task_ids = set(task_ids)
-    tasks = load_tasks(user_id)
-    for t in tasks:
-        if t["id"] in task_ids:
-            t["done"] = True
-    save_tasks(user_id, tasks)
-    now = now_local()
-    today, hm = now.date().isoformat(), now.strftime("%H:%M")
-    store = load_days(user_id)
-    changed = False
-    for iso, day in store.items():
-        if iso < today:
-            continue
-        keep = [i for i in day["items"]
-                if not (i.get("task_id") in task_ids and (iso > today or i["start"] > hm))]
-        if iso > today:   # today's work list keeps them, shown as ✅
-            wl = [w for w in day.get("work_list", []) if w["task_id"] not in task_ids]
-            if len(wl) != len(day.get("work_list", [])):
-                day["work_list"], changed = wl, True
-        if len(keep) != len(day["items"]):
-            day["items"], changed = keep, True
-    if changed:
-        save_days(user_id, store)
-
-
-def done_keyboard():
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("✅ Yes, mark done", callback_data="vd:yes")],
-        [InlineKeyboardButton("➕ No — add it as a task", callback_data="vd:add"),
-         InlineKeyboardButton("❌ Cancel", callback_data="vd:no")],
-    ])
-
-
-async def offer_done(reply_fn, user_id, context, numbers, text):
-    """Ask to confirm completing tasks by their /list numbers."""
-    tasks = load_tasks(user_id)
-    found, missing = [], []
-    for n in numbers:
-        (found if 1 <= n <= len(tasks) else missing).append(n)
-    if not found:
-        await reply_fn(f"There's no task number {', '.join(map(str, missing))} — /list shows the numbers.")
-        return True
-    lines = []
-    for n in found:
-        t = tasks[n - 1]
-        lines.append(f"{n}. {t['title']}" + ("  (already done)" if t.get("done") else ""))
-    note = f"\n\nNo task number {', '.join(map(str, missing))} — check /list." if missing else ""
-    context.user_data["voice_done"] = {"ids": [tasks[n - 1]["id"] for n in found], "text": text}
-    await reply_fn(f"Mark {'these' if len(found) > 1 else 'this'} as done?\n\n" + "\n".join(lines) + note,
-                   reply_markup=done_keyboard())
-    return True
 
 
 _transcribe_lock = asyncio.Semaphore(1)   # one transcription at a time on this machine
@@ -593,20 +523,11 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await finish_review(msg, update.effective_user.id, context.user_data, text)
         return
 
-    numbers = voice.parse_done_numbers(text)
-    if numbers and await offer_done(status.edit_text, update.effective_user.id, context, numbers, text):
+    if not text:
+        await status.edit_text("🤷 I couldn't hear anything in that. Try again?")
         return
-
-    tasks = voice.split_tasks(text)
-    if not tasks:
-        await status.edit_text("🤷 I couldn't hear any tasks in that. Try again?")
-        return
-    context.user_data["voice"] = {"transcript": text, "tasks": tasks}
-    lines = "\n".join(f"{i}. {t}" for i, t in enumerate(tasks, 1))
-    await status.edit_text(
-        f"🎙️ I heard:\n“{text}”\n\n📝 Tasks:\n{lines}",
-        reply_markup=voice_keyboard(len(tasks)),
-    )
+    await status.edit_text(f"🎙️ “{text}”")
+    await process_input(update, context, text)
 
 
 async def _prompt_next_voice_task(message, context):
@@ -648,6 +569,8 @@ async def cmd_list(update: Update, context: ContextTypes.DEFAULT_TYPE):
         cat     = CATEGORIES.get(t.get("category", "deep"), {}).get("emoji", "💼")
         dur_str = fmt_duration(t.get("duration_minutes", 90))
         line    = f"{status} {i}. {pri} {cat} {t['title']}  _{dur_str}_"
+        if not t.get("done") and (t.get("day") or t.get("part")):
+            line += f"  🗓 {fmt_when({**t, 'deadline': None})}"
 
         dl = t.get("deadline")
         if dl:
@@ -1014,25 +937,52 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         pass
 
     elif data.startswith("vd:"):
-        pending = context.user_data.pop("voice_done", None)
-        if not pending:
-            await query.edit_message_text("That has expired — say it again, or use /done.")
+        await resolve_confirm(query.edit_message_text, user_id, context, data.split(":")[1])
+
+    elif data.startswith("as:"):
+        _, tid, field, value = data.split(":", 3)
+        ask = context.user_data.get("ask")
+        if not ask or str(ask.get("cur")) != tid:
+            await query.edit_message_reply_markup(reply_markup=None)   # an old question
             return
-        choice = data.split(":")[1]
-        if choice == "yes":
-            complete_tasks(user_id, pending["ids"])
-            titles = [t["title"] for t in load_tasks(user_id) if t["id"] in set(pending["ids"])]
-            await query.edit_message_text(
-                "🎉 Done and off your schedule:\n" + "\n".join(f"  ✅ {t}" for t in titles)
-                + "\n\n/list to see what's left.")
-        elif choice == "add":
-            await query.edit_message_reply_markup(reply_markup=None)
-            task_id = _create_task(user_id, pending["text"])
-            await query.message.reply_text(
-                f"✅ *{pending['text']}* added!\n\nWhat's the priority?",
-                parse_mode="Markdown", reply_markup=priority_keyboard(task_id))
+        if field in ("skip", "skipall"):
+            answer, shown = (field, None), ("skipped" if field == "skip" else "planning the rest with defaults")
         else:
-            await query.edit_message_text("Cancelled — nothing changed.")
+            fields = {"priority": lambda v: {"priority": v},
+                      "minutes": lambda v: {"minutes": int(v)},
+                      "category": lambda v: {"category": v},
+                      "when": lambda v: {"when": {"any": True} if v == "any" else {"day": v}}}[field](value)
+            answer = ("fields", fields)
+            shown = (CATEGORIES[value]["label"] if field == "category" else
+                     fmt_duration(int(value)) if field == "minutes" else
+                     ("any time" if value == "any" else fmt_date(value)) if field == "when" else value)
+        ask["msg"] = None
+        await query.edit_message_text(query.message.text_html + f"\n✓ <b>{esc(shown)}</b>", parse_mode="HTML")
+        await answer_followup(user_id, context, "", field_answer=answer)
+
+    elif data == "undo":
+        undo = context.user_data.pop("undo", None)
+        if not undo:
+            await query.edit_message_reply_markup(reply_markup=None)
+            return
+        if undo["tasks"]:
+            delete_tasks(user_id, undo["tasks"])
+        if undo["events"]:
+            save_events(user_id, [e for e in load_events(user_id) if e["id"] not in set(undo["events"])])
+            make_plan(user_id)
+        ask = context.user_data.get("ask")
+        if ask:
+            gone = set(undo["tasks"])
+            ask["queue"] = [t for t in ask["queue"] if t not in gone]
+            ask["new"] = [t for t in ask["new"] if t not in gone]
+            if ask.get("cur") in gone:
+                await _clear_ask_buttons(context, user_id, ask)
+                ask["cur"], ask["field"] = None, None
+                if ask["queue"]:
+                    await ask_next(user_id, context)
+                else:
+                    context.user_data.pop("ask", None)
+        await query.edit_message_text("↩️ Undone — " + query.message.text, parse_mode=None)
 
     elif data == "faq_menu":
         await query.edit_message_text(faq.INTRO, parse_mode="HTML", reply_markup=faq_menu())
@@ -1114,13 +1064,10 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.edit_message_text("❌ Voice note discarded.")
             return
         titles = pending["tasks"] if choice == "all" else [pending["transcript"]]
-        created = [(_create_task(user_id, t), t) for t in titles]
-        names = "\n".join(f"  • {t}" for _, t in created)
         await query.edit_message_text(
-            f"📥 Added {len(created)} task{'s' if len(created) != 1 else ''}:\n{names}"
-        )
-        context.user_data["voice_queue"] = created
-        await _prompt_next_voice_task(query.message, context)
+            f"📥 Added {len(titles)} task{'s' if len(titles) != 1 else ''}:\n" + "\n".join(f"  • {t}" for t in titles))
+        await start_tasks(user_id, context, [{"type": "add_task", "title": t} for t in titles])
+        await ask_next(user_id, context)
 
     elif data.startswith("pri:"):
         _, task_id_str, level = data.split(":")
@@ -1241,18 +1188,555 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
 
+# ─── VOICE-FIRST ASSISTANT ────────────────────────────────────────────────────
+# Every voice note and typed message goes through process_input(): it answers a
+# pending question, runs a command, or turns what was said into tasks, then asks
+# follow-ups (priority → length → type → when) that can be answered by voice,
+# typing or a button. When the questions are done the week is re-planned.
+
+FIELD_LABEL = {"priority": "priority", "minutes": "length", "category": "type of task", "when": "day or time"}
+ASK_TEXT = {
+    "priority": "How important is it?\n🎙️ Say “high”, “medium” or “low”, or tap.",
+    "minutes":  "How long will it take?\n🎙️ e.g. “20 minutes”, “an hour”, “two hours”.",
+    "category": "What kind of task is it?\n🎙️ e.g. “work”, “personal”, “side project”, “a call”, “emails”.",
+    "when":     "When do you want to do it?\n🎙️ e.g. “tomorrow evening”, “Friday at 3”, “by Thursday”, “any time”.",
+}
+
+
+def fmt_date(iso):
+    return date.fromisoformat(iso).strftime("%a %-d %b")
+
+
+def fmt_when(t):
+    """'Tue 15 Dec 10:00', 'Fri evening', 'by Thu 17 Dec', or ''."""
+    bits = []
+    if t.get("day"):
+        bits.append(fmt_date(t["day"]))
+    if t.get("time"):
+        bits.append(t["time"])
+    elif t.get("part"):
+        bits.append(t["part"])
+    if t.get("deadline"):
+        bits.append(f"by {fmt_date(t['deadline'])}")
+    return " ".join(bits)
+
+
+def describe_task(t, known):
+    bits = []
+    if "priority" in known:
+        bits.append(f"{PRIORITY_EMOJI.get(t['priority'], '🟡')} {t['priority']}")
+    if "minutes" in known:
+        bits.append(fmt_duration(t["duration_minutes"]))
+    if "category" in known:
+        c = CATEGORIES.get(t["category"], {})
+        bits.append(f"{c.get('emoji', '')} {c.get('label', t['category'])}")
+    if "when" in known and (w := fmt_when(t)):
+        bits.append(f"📅 {w}")
+    return f"<b>{esc(t['title'])}</b>" + (f" · {' · '.join(bits)}" if bits else "")
+
+
+def apply_fields(task, fields, today=None):
+    """Write spoken details onto a task. Returns the set of fields that are now known."""
+    today = today or now_local().date()
+    known = set()
+    if fields.get("priority") in PRIORITY_ORDER:
+        task["priority"] = fields["priority"]
+        known.add("priority")
+    if isinstance(fields.get("minutes"), int) and 5 <= fields["minutes"] <= 12 * 60:
+        task["duration_minutes"] = fields["minutes"]
+        known.add("minutes")
+    if fields.get("category") in CATEGORIES:
+        task["category"] = fields["category"]
+        known.add("category")
+    w = fields.get("when") or {}
+    if w:
+        if w.get("any"):
+            task["day"] = task["time"] = task["part"] = None
+        if w.get("deadline"):
+            task["deadline"] = w["deadline"]
+        if w.get("day"):
+            task["day"] = w["day"]
+            task["part"] = task["time"] = None
+        if w.get("time"):
+            task["time"] = w["time"]
+            if not task.get("day"):   # "at 3" with no day: the next 3 o'clock
+                later = w["time"] > now_local().strftime("%H:%M")
+                task["day"] = (today if later else today + timedelta(days=1)).isoformat()
+        if w.get("part"):
+            task["part"] = w["part"]
+            task["time"] = None if not w.get("time") else task["time"]
+        known.add("when")
+    return known
+
+
+def _create_task(user_id, title, fields=None):
+    """New task with defaults; returns (task_id, fields the user actually gave)."""
+    register_user(user_id)
+    tasks   = load_tasks(user_id)
+    task_id = max((t["id"] for t in tasks), default=0) + 1
+    task = {
+        "id": task_id, "title": title, "done": False,
+        "priority": "medium", "duration_minutes": 60,
+        "category": "personal", "created": datetime.now().isoformat(),
+        "deadline": None, "depends_on": [], "day": None, "time": None, "part": None,
+    }
+    known = apply_fields(task, fields or {})
+    tasks.append(task)
+    save_tasks(user_id, tasks)
+    return task_id, known
+
+
+def _unschedule(user_id, task_ids):
+    """Take tasks out of today's remaining plan and all future days."""
+    now = now_local()
+    today, hm = now.date().isoformat(), now.strftime("%H:%M")
+    store = load_days(user_id)
+    changed = False
+    for iso, day in store.items():
+        if iso < today:
+            continue
+        keep = [i for i in day["items"]
+                if not (i.get("task_id") in task_ids and (iso > today or i["start"] > hm))]
+        if iso > today:   # today's work list keeps them, shown as ✅
+            wl = [w for w in day.get("work_list", []) if w["task_id"] not in task_ids]
+            if len(wl) != len(day.get("work_list", [])):
+                day["work_list"], changed = wl, True
+        if len(keep) != len(day["items"]):
+            day["items"], changed = keep, True
+    if changed:
+        save_days(user_id, store)
+
+
+def complete_tasks(user_id, task_ids):
+    """Mark tasks done and take them out of today's remaining and future plan."""
+    task_ids = set(task_ids)
+    tasks = load_tasks(user_id)
+    for t in tasks:
+        if t["id"] in task_ids:
+            t["done"] = True
+    save_tasks(user_id, tasks)
+    _unschedule(user_id, task_ids)
+
+
+def delete_tasks(user_id, task_ids):
+    task_ids = set(task_ids)
+    tasks = [t for t in load_tasks(user_id) if t["id"] not in task_ids]
+    for t in tasks:
+        t["depends_on"] = [d for d in t.get("depends_on", []) if d not in task_ids]
+    save_tasks(user_id, tasks)
+    _unschedule(user_id, task_ids)
+
+
+# ── yes/no confirmations (done, delete) ──────────────────────────────────────
+
+def confirm_keyboard(kind):
+    yes = {"done": "✅ Yes, mark done", "delete": "🗑 Yes, delete"}[kind]
+    rows = [[InlineKeyboardButton(yes, callback_data="vd:yes")]]
+    if kind == "done":
+        rows.append([InlineKeyboardButton("➕ No — add it as a task", callback_data="vd:add"),
+                      InlineKeyboardButton("❌ Cancel", callback_data="vd:no")])
+    else:
+        rows.append([InlineKeyboardButton("❌ Cancel", callback_data="vd:no")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def offer_confirm(reply_fn, user_id, context, kind, numbers, text):
+    """Ask to confirm completing or deleting tasks by their /list numbers."""
+    tasks = load_tasks(user_id)
+    found   = [n for n in numbers if 1 <= n <= len(tasks)]
+    missing = [n for n in numbers if n not in found]
+    if not found:
+        await reply_fn(f"There's no task number {', '.join(map(str, missing))} — /list shows the numbers.")
+        return True
+    lines = []
+    for n in found:
+        t = tasks[n - 1]
+        lines.append(f"{n}. {t['title']}" + ("  (already done)" if kind == "done" and t.get("done") else ""))
+    note = f"\n\nNo task number {', '.join(map(str, missing))} — check /list." if missing else ""
+    context.user_data["confirm"] = {"kind": kind, "ids": [tasks[n - 1]["id"] for n in found], "text": text}
+    them = "these" if len(found) > 1 else "this"
+    q = f"Mark {them} as done?" if kind == "done" else f"Delete {them}?"
+    await reply_fn(f"{q}\n\n" + "\n".join(lines) + note + "\n\n🎙️ Say “yes” or “no”, or tap.",
+                   reply_markup=confirm_keyboard(kind))
+    return True
+
+
+async def offer_done(reply_fn, user_id, context, numbers, text):
+    return await offer_confirm(reply_fn, user_id, context, "done", numbers, text)
+
+
+async def resolve_confirm(reply_fn, user_id, context, choice):
+    """choice: 'yes', 'no' or 'add'. reply_fn edits the question or sends a new message."""
+    pending = context.user_data.pop("confirm", None)
+    if not pending:
+        await reply_fn("That has expired — say it again.")
+        return
+    if choice == "yes" and pending["kind"] == "done":
+        complete_tasks(user_id, pending["ids"])
+        titles = [t["title"] for t in load_tasks(user_id) if t["id"] in set(pending["ids"])]
+        await reply_fn("🎉 Done and off your schedule:\n" + "\n".join(f"  ✅ {t}" for t in titles)
+                       + "\n\n/list to see what's left.")
+    elif choice == "yes":
+        titles = [t["title"] for t in load_tasks(user_id) if t["id"] in set(pending["ids"])]
+        delete_tasks(user_id, pending["ids"])
+        await reply_fn("🗑 Deleted:\n" + "\n".join(f"  • {t}" for t in titles)
+                       + "\n\nThe numbers in /list have moved up.")
+    elif choice == "add":
+        await reply_fn(f"OK — adding “{pending['text']}” as a task.")
+        await start_tasks(user_id, context, [{"type": "add_task", "title": pending["text"]}])
+        await ask_next(user_id, context)
+    else:
+        await reply_fn("Cancelled — nothing changed.")
+
+
+# ── follow-up questions ──────────────────────────────────────────────────────
+
+def ask_keyboard(task_id, field, task):
+    p = f"as:{task_id}:{field}:"
+    if field == "priority":
+        rows = [[InlineKeyboardButton("🔴 High", callback_data=p + "high"),
+                 InlineKeyboardButton("🟡 Medium", callback_data=p + "medium"),
+                 InlineKeyboardButton("🟢 Low", callback_data=p + "low")]]
+    elif field == "minutes":
+        rows = [[InlineKeyboardButton(lbl, callback_data=p + str(m))
+                 for lbl, m in (("15 min", 15), ("30 min", 30), ("1 h", 60), ("2 h", 120), ("3 h", 180))]]
+    elif field == "category":
+        rows = [[InlineKeyboardButton("💼 Work", callback_data=p + "deep"),
+                 InlineKeyboardButton("🏠 Personal", callback_data=p + "personal"),
+                 InlineKeyboardButton("🛠 Side project", callback_data=p + "side")],
+                [InlineKeyboardButton("📞 Call", callback_data=p + "calls"),
+                 InlineKeyboardButton("📧 Email/admin", callback_data=p + "admin"),
+                 InlineKeyboardButton("📋 Review", callback_data=p + "review"),
+                 InlineKeyboardButton("🗂️ Planning", callback_data=p + "planning")]]
+    else:
+        today = now_local().date()
+        days = [today + timedelta(days=i) for i in range(7)]
+        rows = [[InlineKeyboardButton("Today", callback_data=p + days[0].isoformat()),
+                 InlineKeyboardButton("Tomorrow", callback_data=p + days[1].isoformat())],
+                [InlineKeyboardButton(d.strftime("%a"), callback_data=p + d.isoformat()) for d in days[2:]],
+                [InlineKeyboardButton("🤷 Any time — you pick", callback_data=p + "any")]]
+    rows.append([InlineKeyboardButton("⏭ Skip", callback_data=f"as:{task_id}:skip:"),
+                 InlineKeyboardButton("⏩ Just plan it", callback_data=f"as:{task_id}:skipall:")])
+    return InlineKeyboardMarkup(rows)
+
+
+def _task_by_id(tasks, task_id):
+    return next((t for t in tasks if t["id"] == task_id), None)
+
+
+async def _clear_ask_buttons(context, user_id, ask):
+    if ask.get("msg"):
+        try:
+            await context.bot.edit_message_reply_markup(chat_id=user_id, message_id=ask["msg"], reply_markup=None)
+        except Exception:
+            pass
+        ask["msg"] = None
+
+
+async def ask_next(user_id, context, note=None):
+    """Ask the next missing detail, or finish (re-plan and say where things went).
+
+    note: a line shown first, e.g. what was just understood."""
+    ask = context.user_data.get("ask")
+    if not ask:
+        return
+    await _clear_ask_buttons(context, user_id, ask)
+    tasks = load_tasks(user_id)
+    while True:
+        if ask.get("cur") is None:
+            if not ask["queue"]:
+                await finish_followups(user_id, context, note)
+                return
+            ask["cur"] = ask["queue"].pop(0)
+        task = _task_by_id(tasks, ask["cur"])
+        known = set(ask["known"].get(str(ask["cur"]), []))
+        missing = [f for f in understand.FIELDS if f not in known]
+        if task and not task.get("done") and missing:
+            break
+        ask["cur"], ask["field"] = None, None
+    ask["field"] = missing[0]
+    total = len(ask["new"])
+    pos = ask["new"].index(task["id"]) + 1 if task["id"] in ask["new"] else 1
+    head = f"<b>{esc(task['title'])}</b>" + (f"  <i>(task {pos} of {total})</i>" if total > 1 else "")
+    text = ASK_TEXT[ask["field"]]
+    if ask["field"] == "when" and task.get("category") in life.WORK_CATEGORIES:
+        text = ("Which day? It goes on that day's work list.\n"
+                "🎙️ e.g. “Wednesday”, “by Thursday”, “any time”.")
+    sent = await context.bot.send_message(
+        user_id, (f"{note}\n\n" if note else "") + f"{head}\n{esc(text)}", parse_mode="HTML",
+        reply_markup=ask_keyboard(task["id"], ask["field"], task))
+    ask["msg"] = sent.message_id
+
+
+def placement(task, store, today_iso):
+    """Where the plan put a task, in words."""
+    for iso in sorted(d for d in store if d >= today_iso):
+        day = store[iso]
+        for i in day["items"]:
+            if i.get("task_id") == task["id"]:
+                return f"{fmt_date(iso)} {i['start']}–{i['end']}"
+            if i.get("area") == "side" and task["title"] in i.get("tasks", []):
+                return f"{fmt_date(iso)} {i['start']} in side-project time"
+        if any(w["task_id"] == task["id"] for w in day.get("work_list", [])):
+            return f"{fmt_date(iso)} work list"
+    if task.get("day") and task["day"] > max(store, default=""):
+        return f"{fmt_date(task['day'])} — it'll show when that week is planned"
+    return "⚠️ didn't fit this week — say a shorter length or a day"
+
+
+async def finish_followups(user_id, context, note=None):
+    ask = context.user_data.pop("ask", None)
+    if not ask:
+        return
+    await _clear_ask_buttons(context, user_id, ask)
+    tasks = load_tasks(user_id)
+    new = [t for t in (_task_by_id(tasks, i) for i in ask["new"]) if t and not t.get("done")]
+    if not new:
+        return
+    make_plan(user_id)
+    store = load_days(user_id)
+    today_iso = now_local().date().isoformat()
+    lines = [f"• {esc(t['title'])} → {esc(placement(t, store, today_iso))}" for t in new]
+    await context.bot.send_message(
+        user_id, (f"{note}\n\n" if note else "") + "🗓️ <b>Planned</b>\n" + "\n".join(lines) +
+        "\n\n<i>/today for today · /plan for the week · to change one, say e.g. “move 2 to Friday” "
+        "(numbers are in /list)</i>",
+        parse_mode="HTML")
+
+
+async def answer_followup(user_id, context, text, field_answer=None):
+    """Use text (or a tapped value) as the answer to the open question. True if it was one."""
+    ask = context.user_data.get("ask")
+    if not ask or not ask.get("field"):
+        return False
+    field = ask["field"]
+    if field_answer is None:
+        if understand.is_skip_all(text):
+            field_answer = ("skipall", None)
+        elif understand.is_skip(text):
+            field_answer = ("skip", None)
+        elif understand.yes_no(text) is False:
+            field_answer = ("skipall", None)
+        elif understand.looks_like_answer(text):
+            fields = understand.parse_answer(text, field, now_local().date())
+            if not fields:
+                await context.bot.send_message(
+                    user_id, f"🤔 Didn't catch that as a {FIELD_LABEL[field]}. "
+                    "Try again, tap a button, or say “skip”.")
+                return True
+            field_answer = ("fields", fields)
+        else:
+            return False
+    kind, fields = field_answer
+    cur = str(ask["cur"])
+    known = set(ask["known"].get(cur, []))
+    if kind == "skipall":
+        for tid in [ask["cur"]] + ask["queue"]:
+            ask["known"][str(tid)] = list(understand.FIELDS)
+        ask["queue"], ask["cur"], ask["field"] = [], None, None
+        await finish_followups(user_id, context)
+        return True
+    note = None
+    if kind == "skip":
+        known.add(field)
+    else:
+        tasks = load_tasks(user_id)
+        task = _task_by_id(tasks, ask["cur"])
+        if task:
+            got = apply_fields(task, fields)
+            known |= got
+            save_tasks(user_id, tasks)
+            if text:   # spoken/typed: say what we understood (a tapped button shows it already)
+                note = "✓ " + describe_task(task, got).split(" · ", 1)[-1] if got else None
+    ask["known"][cur] = sorted(known)
+    await ask_next(user_id, context, note)
+    return True
+
+
+async def start_tasks(user_id, context, actions, text=None):
+    """Create tasks from add_task actions and queue their follow-up questions."""
+    ud = context.user_data
+    ask = ud.setdefault("ask", {"queue": [], "cur": None, "field": None, "known": {}, "new": [], "msg": None})
+    created = []
+    for a in actions:
+        tid, known = _create_task(user_id, a["title"], a)
+        ask["queue"].append(tid)
+        ask["new"].append(tid)
+        ask["known"][str(tid)] = sorted(known)
+        created.append(tid)
+    return created
+
+
+def undo_keyboard():
+    return InlineKeyboardMarkup([[InlineKeyboardButton("↩️ Undo", callback_data="undo")]])
+
+
+async def run_actions(update, context, actions, text):
+    """Carry out what was said: add, schedule, complete, delete, change, run commands, ask Claude."""
+    user_id = update.effective_user.id
+    msg = update.message
+    today = now_local().date()
+    adds = [a for a in actions if a["type"] == "add_task"]
+    lines, events_added, replan = [], [], False
+    done_nums, del_nums = [], []
+
+    created = await start_tasks(user_id, context, adds) if adds else []
+    tasks = load_tasks(user_id)
+    for tid in created:
+        t = _task_by_id(tasks, tid)
+        lines.append("➕ " + describe_task(t, context.user_data["ask"]["known"][str(tid)]))
+
+    for a in actions:
+        typ = a["type"]
+        if typ == "add_event":
+            w = a.get("when", {})
+            day = w.get("day") or today.isoformat()
+            start = w["time"]
+            end = a.get("end_time") or life.to_hhmm(min(24 * 60 - 1, life.to_min(start) + a.get("minutes", 60)))
+            if end <= start:
+                end = life.to_hhmm(min(24 * 60 - 1, life.to_min(start) + 60))
+            events = load_events(user_id)
+            ev_id = max((e["id"] for e in events), default=0) + 1
+            events.append({"id": ev_id, "title": a["title"], "date": day, "start": start, "end": end})
+            save_events(user_id, events)
+            events_added.append(ev_id)
+            lines.append(f"📌 <b>{esc(a['title'])}</b> · {fmt_date(day)} {start}–{end}")
+            replan = True
+        elif typ == "complete":
+            done_nums += a["numbers"]
+        elif typ == "delete":
+            del_nums += a["numbers"]
+        elif typ == "update":
+            for n in a["numbers"]:
+                if 1 <= n <= len(tasks):
+                    t = tasks[n - 1]
+                    changed = apply_fields(t, a)
+                    if changed:
+                        lines.append(f"✏️ {n}. " + describe_task(t, changed))
+                        replan = True
+            save_tasks(user_id, tasks)
+
+    if lines:
+        context.user_data["undo"] = {"tasks": created, "events": events_added}
+        await msg.reply_text("\n".join(lines), parse_mode="HTML",
+                             reply_markup=undo_keyboard() if created or events_added else None)
+    if done_nums:
+        await offer_confirm(msg.reply_text, user_id, context, "done", done_nums, text)
+    elif del_nums:
+        await offer_confirm(msg.reply_text, user_id, context, "delete", del_nums, text)
+
+    for a in actions:
+        if a["type"] == "command":
+            await run_command(update, context, a["command"])
+        elif a["type"] == "question":
+            await coach_answer(msg, user_id, a["question"][:MAX_QUESTION_CHARS])
+
+    if created or context.user_data.get("ask", {}).get("field"):
+        await ask_next(user_id, context)
+    elif replan:
+        make_plan(user_id)
+        await msg.reply_text("🗓️ Plan updated — /today or /plan to see it.")
+    if not (lines or done_nums or del_nums or any(a["type"] in ("command", "question") for a in actions)):
+        await msg.reply_text("🤷 I didn't catch a task or a command in that. Try again, or /faq voice "
+                             "for what you can say.")
+
+
+async def run_command(update, context, cmd):
+    user_id = update.effective_user.id
+    simple = {"list": cmd_list, "today": cmd_today, "now": cmd_now, "plan": cmd_plan,
+              "review": cmd_review, "help": cmd_faq}
+    if cmd in simple:
+        await simple[cmd](update, context)
+    elif cmd == "plan_next":
+        plan = make_plan(user_id, life.next_monday(now_local().date()))
+        await reply_long(update.message.reply_text, format_plan(user_id, plan))
+    elif cmd in ("briefs_on", "briefs_off"):
+        lf = load_life(user_id)
+        lf["briefs_on"] = cmd == "briefs_on"
+        save_life(user_id, lf)
+        schedule_user_jobs(context.application.job_queue, user_id)
+        await update.message.reply_text("🔔 Briefs are on." if lf["briefs_on"] else "🔕 Briefs are off.")
+
+
+def parse_context(user_id):
+    now = now_local()
+    today = now.date()
+    tasks = load_tasks(user_id)[:150]
+    return {
+        "now": now.strftime("%A %Y-%m-%d %H:%M ") + str(TZ),
+        "dates": ", ".join((today + timedelta(days=i)).strftime("%a %Y-%m-%d") for i in range(14)),
+        "tasks": "\n".join(f"{n}. {t['title']}" + (" (done)" if t.get("done") else "")
+                           for n, t in enumerate(tasks, 1)),
+    }
+
+
+async def process_input(update, context, text):
+    """One entry point for everything the user says or types."""
+    user_id = update.effective_user.id
+    register_user(user_id)
+    msg = update.message
+    text = (text or "").strip()
+    if not text:
+        return
+    ud = context.user_data
+    today = now_local().date()
+
+    # 1. a yes/no we're waiting for
+    if ud.get("confirm") and (yn := understand.yes_no(text)) is not None:
+        await resolve_confirm(msg.reply_text, user_id, context, "yes" if yn else "no")
+        return
+    ud.pop("confirm", None)
+
+    # 2. an answer to a follow-up question
+    if await answer_followup(user_id, context, text):
+        return
+
+    # 3. things we can understand without Claude
+    if cmd := understand.parse_command(text):
+        await run_command(update, context, cmd)
+        return
+    if nums := voice.parse_done_numbers(text):
+        await offer_confirm(msg.reply_text, user_id, context, "done", nums, text)
+        return
+    if nums := voice.parse_delete_numbers(text):
+        await offer_confirm(msg.reply_text, user_id, context, "delete", nums, text)
+        return
+    if upd := understand.parse_update(text, today):
+        n, fields = upd
+        await run_actions(update, context, [{"type": "update", "numbers": [n], **fields}], text)
+        return
+    if len(text.split()) <= 3 and (understand.yes_no(text) is not None or understand.is_skip(text)
+                                   or understand.is_skip_all(text)):
+        await msg.reply_text("There's nothing waiting for an answer right now. "
+                             "Say a task, or “show my list”.")
+        return
+
+    # 4. Claude for anything longer; simple rules otherwise
+    actions = None
+    if len(text.split()) >= 4 and ai_allowed(user_id, "parse"):
+        raw = await coach.parse_request(text, parse_context(user_id))
+        if raw is not None:
+            actions = understand.clean_ai_actions(raw, len(load_tasks(user_id)), today)
+    if actions is None:
+        actions = understand.local_actions(text, today, voice.split_tasks)
+    await run_actions(update, context, actions, text)
+
+
 # ─── CLAUDE ACCESS ────────────────────────────────────────────────────────────
 
-_ai_usage = defaultdict(int)   # (user_id, date) → Claude calls today
+_ai_usage = defaultdict(int)   # (user_id, date, kind) → Claude calls today
 
 
-def ai_allowed(user_id):
-    """True (and counts one call) if this user may use Claude right now."""
+def ai_allowed(user_id, kind="coach"):
+    """True (and counts one call) if this user may use Claude right now.
+
+    kind 'coach' (briefs, reviews, questions) and 'parse' (understanding voice notes) have separate limits.
+    """
     if user_id not in AI_USERS:
         return False
-    key = (user_id, datetime.now().date())
-    if _ai_usage[key] >= AI_DAILY_LIMIT:
-        logger.warning("Claude daily limit reached for %s", user_id)
+    key = (user_id, datetime.now().date(), kind)
+    if _ai_usage[key] >= (AI_DAILY_LIMIT if kind == "coach" else AI_PARSE_DAILY_LIMIT):
+        logger.warning("Claude daily %s limit reached for %s", kind, user_id)
         return False
     _ai_usage[key] += 1
     return True

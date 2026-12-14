@@ -163,7 +163,10 @@ def _area_day_order(days, area_key, area, counts):
 def build_plan(start_date, life, tasks, events, now=None, n_days=7):
     """Return a plan dict for n_days starting at start_date.
 
-    tasks:  task dicts (id, title, done, priority, duration_minutes, category, deadline)
+    tasks:  task dicts (id, title, done, priority, duration_minutes, category, deadline,
+            and optionally day YYYY-MM-DD, time HH:MM, part morning/afternoon/evening)
+            A task with day + time is pinned there like an event; a task with a day
+            is planned on that day; one with only a part goes in that part of a day.
     events: one-off events (date YYYY-MM-DD, start, end, title)
     now:    datetime; blocks on start_date are not placed before it.
     """
@@ -186,6 +189,62 @@ def build_plan(start_date, life, tasks, events, now=None, n_days=7):
                 d.items.append({"kind": "event", "area": "event", "title": ev["title"], "_start": s, "_end": e})
 
     overflow = []
+    by_date = {d.date.isoformat(): d for d in days}
+    last = days[-1].date.isoformat()
+    pending = [t for t in tasks if not t.get("done")]
+    # a chosen day before this plan's first day no longer applies; one after it is for a later plan
+    later = {t["id"] for t in pending if (t.get("day") or "") > last}
+    pending = [t for t in pending if t["id"] not in later]
+    pinned = [t for t in pending if t.get("time") and t.get("day") in by_date]
+    for t in pinned:
+        d = by_date[t["day"]]
+        s = to_min(t["time"])
+        e = min(24 * 60 - 1, s + max(15, int(t.get("duration_minutes", 60))))
+        d.block(s, e)
+        d.items.append({"kind": "task", "area": "personal" if t.get("category") in ("personal", None) else t.get("category"),
+                        "title": t["title"], "task_id": t["id"], "_start": s, "_end": e})
+    pinned_ids = {t["id"] for t in pinned}
+    pending = [t for t in pending if t["id"] not in pinned_ids]
+
+    def chosen_day(t):
+        return by_date.get(t.get("day") or "")
+
+    def slot_task(t, choices, kind_area="personal"):
+        """Place t in the first (day, range) with room. Returns True if placed."""
+        mins = max(15, int(t.get("duration_minutes", 60)))
+        for d, rng in choices:
+            if rng is PERSONAL_PREFERRED:
+                rng = WHEN_RANGES["weekend"] if d.date.weekday() >= 5 else (17 * 60, 24 * 60)
+            slot = d.find_slot(mins, rng, not_before.get(d.date, 0))
+            if slot is not None:
+                d.block(slot, slot + mins)
+                d.items.append({"kind": "task", "area": kind_area, "title": t["title"],
+                                "task_id": t["id"], "_start": slot, "_end": slot + mins})
+                return True
+        return False
+
+    def personal_choices(t):
+        part = WHEN_RANGES.get(t.get("part") or "")
+        if chosen_day(t):
+            ds = [chosen_day(t)]
+        else:
+            ds = sorted(days, key=lambda d: (d.minutes_planned(), d.date))
+        ranges = [part, WHEN_RANGES["any"]] if part else [PERSONAL_PREFERRED, WHEN_RANGES["any"]]
+        return [(d, rng) for rng in ranges for d in ds]
+
+    # 1b. tasks on a day they chose get their slot before life areas take the time
+    early = set()
+    for t in sorted(pending, key=_task_sort_key):
+        if not chosen_day(t):
+            continue
+        cat = t.get("category", "deep")
+        if cat == "personal" or (cat in WORK_CATEGORIES and chosen_day(t).date.weekday() not in
+                                 {d for f in life["fixed"] if f["area"] == "work" for d in f["days"]}):
+            if not slot_task(t, personal_choices(t), "personal" if cat == "personal" else "work"):
+                overflow.append(t["title"])
+            early.add(t["id"])
+    pending = [t for t in pending if t["id"] not in early]
+
 
     # 2. life areas
     counts = defaultdict(int)
@@ -216,39 +275,34 @@ def build_plan(start_date, life, tasks, events, now=None, n_days=7):
             if not placed:
                 overflow.append(f"{area['label']} ({block} min block)")
 
-    pending = [t for t in tasks if not t.get("done")]
     pending.sort(key=_task_sort_key)
 
-    # 3a. side-project tasks ride on side-project blocks
+    # 3a. side-project tasks ride on side-project blocks (on their chosen day, if any)
     side_blocks = [i for d in days for i in sorted(d.items, key=lambda i: i["_start"])
                    if i.get("area") == "side" and i["kind"] == "area"]
     side_tasks = [t for t in pending if t.get("category") == "side"]
     bi = 0
     for t in side_tasks:
+        if chosen_day(t):
+            same_day = [i for i in sorted(chosen_day(t).items, key=lambda i: i["_start"])
+                        if i.get("area") == "side" and i["kind"] == "area"]
+            if same_day:
+                same_day[0]["tasks"].append(t["title"])
+            elif not slot_task(t, personal_choices(t), "side"):
+                overflow.append(t["title"])
+            continue
         if not side_blocks:
             overflow.append(t["title"])
             continue
         side_blocks[bi % len(side_blocks)]["tasks"].append(t["title"])
         bi += 1
 
-    # 3b. personal tasks into free time (outside work), spread across days
-    for t in (t for t in pending if t.get("category") == "personal"):
-        mins = max(15, int(t.get("duration_minutes", 60)))
-        placed = False
-        # prefer after-work evenings and weekend daytime over pre-work gaps
-        options = [(d, rng) for rng in (PERSONAL_PREFERRED, WHEN_RANGES["any"])
-                   for d in sorted(days, key=lambda d: (d.minutes_planned(), d.date))]
-        for d, rng in options:
-            if rng is PERSONAL_PREFERRED:
-                rng = WHEN_RANGES["weekend"] if d.date.weekday() >= 5 else (17 * 60, 24 * 60)
-            slot = d.find_slot(mins, rng, not_before.get(d.date, 0))
-            if slot is not None:
-                d.block(slot, slot + mins)
-                d.items.append({"kind": "task", "area": "personal", "title": t["title"],
-                                "task_id": t["id"], "_start": slot, "_end": slot + mins})
-                placed = True
-                break
-        if not placed:
+    # 3b. personal tasks into free time (outside work), spread across days;
+    # ones with a chosen day first, so flexible ones don't take their room
+    personal = [t for t in pending if t.get("category") == "personal"]
+    personal.sort(key=lambda t: (not chosen_day(t), not t.get("part")))
+    for t in personal:
+        if not slot_task(t, personal_choices(t)):
             overflow.append(t["title"])
 
     # 4. work lists
@@ -264,6 +318,14 @@ def build_plan(start_date, life, tasks, events, now=None, n_days=7):
     load = defaultdict(int)
     for t in (t for t in pending if t.get("category", "deep") in WORK_CATEGORIES):
         mins = int(t.get("duration_minutes", 90))
+        if (d := chosen_day(t)):
+            if d.date in work_cap:          # their choice wins over the 70% cap
+                load[d.date] += mins
+                work_lists[d.date].append({"task_id": t["id"], "title": t["title"], "minutes": mins,
+                                           "priority": t.get("priority", "medium")})
+            elif not slot_task(t, personal_choices(t), "work"):   # e.g. a work task on Saturday
+                overflow.append(t["title"])
+            continue
         fits = [dt for dt in sorted(work_cap) if load[dt] + mins <= work_cap[dt]]
         if not fits:
             overflow.append(t["title"])
