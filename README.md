@@ -100,6 +100,35 @@ Entries are stored on your machine; their text is sent to Claude for replies and
 only). Messages that mention suicide or self-harm get crisis contacts straight away, without waiting for Claude. The
 numbers are for the UK: change `CRISIS_TEXT` in `journal.py` if you are elsewhere. It is not a medical tool.
 
+## Quick buttons
+
+Four buttons stay under the message box:
+
+| Button | What it does |
+|---|---|
+| ▶️ What now | Same as `/now` |
+| 📅 Today | Same as `/today` |
+| ➕ Add | Asks for a task; the next text or voice note (within 10 minutes) becomes one. “cancel” stops |
+| 🆘 I'm stuck | One thing to do, with a 2-minute first step. ▶️ Start, or 🔀 Something else. Works without Claude |
+
+A press is never read as a task, an answer or a journal entry, and questions that were open stay open.
+People who joined earlier get the buttons after their next message or tap. `/start` brings them back.
+
+## Nudges before each block
+
+A few minutes before every timed block in today's plan you get a short reminder:
+
+- **▶️ Start** shows one tiny first step (built-in rules in `nudges.py`, no Claude).
+- **💤 Snooze 10 min** reminds you again.
+- **❌ Skip** marks the block skipped, as in `/today`. ↩️ Undo takes it back.
+
+`/nudges` shows the switches; `/nudges on`, `/nudges off` and `/nudges 10` (1–60 minutes, default 5) work too.
+Until you choose, nudges follow your briefs: on if `/briefs` is on, otherwise off. Marked blocks get no nudge. The
+tasks on a work list have no set time, so only the work block itself gets one.
+
+One job checks the saved plan every 30 seconds, so nudges survive a restart and follow a re-plan. If the bot was off
+when a nudge was due, it still arrives as long as the block hasn't begun.
+
 ## Daily use
 
 | Command | What it does |
@@ -107,6 +136,7 @@ numbers are for the UK: change `CRISIS_TEXT` in `journal.py` if you are elsewher
 | send text or a 🎙️ voice note | See *Voice first* above |
 | `/today` | Today's plan. Tap a block to mark ✅ done · 🌓 partly · ❌ skipped |
 | `/now` | What to do right now, and what's next |
+| `/nudges` | Reminder before each block: on, off, how early |
 | `/briefs on` | Morning, afternoon and evening check-ins, each with a short note from Claude |
 
 The **morning brief** shows the day and one tiny first step. The **afternoon
@@ -137,7 +167,9 @@ next week's plan arrives on Sunday at 20:00.
    and you pick from it as you go.
 
 A buffer (10 min by default) is kept after every block for transitions.
-Re-planning in the middle of a day keeps whatever you've already marked.
+Re-planning in the middle of a day keeps whatever you've already marked or
+started. Those blocks count towards the area's weekly hours, and a skipped task
+moves to another day.
 
 ## Settings
 
@@ -168,7 +200,7 @@ reached, briefs and reviews still go out, without the coaching part.
 | Env var | Default | Meaning |
 |---|---|---|
 | `BOT_TOKEN` | — | Telegram bot token (required) |
-| `PLANNER_TZ` | `Europe/London` | Timezone for briefs and weekly jobs |
+| `PLANNER_TZ` | `Europe/London` | Timezone for briefs, nudges and weekly jobs |
 | `AI_USERS` | — | Comma-separated Telegram user IDs allowed to use Claude (briefs' notes, review, /coach). Nobody else can run up your bill |
 | `AI_DAILY_LIMIT` | `25` | Max Claude coaching calls (briefs, review, /coach) per user per day |
 | `AI_PARSE_DAILY_LIMIT` | `80` | Max voice notes/messages per user per day understood by Claude; after that, simple rules |
@@ -181,6 +213,8 @@ reached, briefs and reviews still go out, without the coaching part.
 ```
 data/
   users.json             ← registered user IDs
+  keyboards.json         ← users who already got the quick buttons
+  nudges_<id>.json       ← nudges already sent and snoozes (today onwards)
   config_<id>.json       ← settings (life areas, fixed blocks, briefs under "life")
   tasks_<id>.json        ← tasks
   days_<id>.json         ← planned days with ✅/🌓/❌ status (last 70 days)
