@@ -89,6 +89,17 @@ up to `AI_PARSE_DAILY_LIMIT` a day); short ones, and everything when Claude isn'
 simple rules in `understand.py`. A task with a day and time is pinned there; one with just a day is planned on
 that day (before life areas take the time); a part of the day (“evening”) is respected.
 
+## ADHD journal
+
+`/journal`, or start a voice note with “Journal: …”, or just say how you feel (“I'm overwhelmed and can't start”).
+The entry is saved, Claude replies to that moment, and any tiny next step can be added to today with one tap.
+`/journal week` shows patterns and recommendations for the week ahead; it also arrives on Sunday at 20:00 if you
+wrote anything that week. `/journal log` lists entries and `/journal delete <n>` removes one.
+
+Entries are stored on your machine; their text is sent to Claude for replies and the weekly summary (`AI_USERS`
+only). Messages that mention suicide or self-harm get crisis contacts straight away, without waiting for Claude. The
+numbers are for the UK: change `CRISIS_TEXT` in `journal.py` if you are elsewhere. It is not a medical tool.
+
 ## Daily use
 
 | Command | What it does |
@@ -161,6 +172,7 @@ reached, briefs and reviews still go out, without the coaching part.
 | `AI_USERS` | — | Comma-separated Telegram user IDs allowed to use Claude (briefs' notes, review, /coach). Nobody else can run up your bill |
 | `AI_DAILY_LIMIT` | `25` | Max Claude coaching calls (briefs, review, /coach) per user per day |
 | `AI_PARSE_DAILY_LIMIT` | `80` | Max voice notes/messages per user per day understood by Claude; after that, simple rules |
+| `AI_JOURNAL_DAILY_LIMIT` | `20` | Max journal replies from Claude per user per day |
 | `MAX_VOICE_SECONDS` | `180` | Longer voice notes are refused (no transcription) |
 | `WHISPER_MODEL` | `small` | Voice transcription model (`base` is faster, `medium` more accurate) |
 
@@ -173,6 +185,8 @@ data/
   tasks_<id>.json        ← tasks
   days_<id>.json         ← planned days with ✅/🌓/❌ status (last 70 days)
   reviews_<id>.json      ← weekly reviews and Claude's suggestions
+  journal_<id>.json      ← journal entries
+  journal_weeks_<id>.json ← weekly patterns and recommendations
   events_<id>.json       ← one-off events
   schedule_<id>.json     ← last plan's metadata (start, what didn't fit)
 ```
