@@ -69,12 +69,31 @@ areas (partner time, family, exercise, side project, down time) and routines
 
 ---
 
+## Voice first
+
+Hold the mic and talk. Typing works the same way.
+
+- **Add and plan:** “Call the plumber tomorrow at 9, it's urgent, and book a haircut Saturday afternoon” becomes
+  two tasks with the details you said filled in. The bot then asks only what's missing, one question at a time
+  (priority → how long → what kind → when), and you answer by voice, typing or a button. “skip” skips one
+  question; “just plan it” stops the questions. Then the week is re-planned and the bot says where each task went.
+  Tap ↩️ Undo if it got something wrong.
+- **Appointments:** “Dentist on Friday from 2 to 3” is pinned in the plan.
+- **Finish, remove, change:** “done 2 and 5”, “I called the bank”, “delete 3” (confirm with “yes”),
+  “make 3 high priority”, “move 4 to Friday”, “task 2 takes two hours”.
+- **Look:** “show my list”, “what's on today”, “what now”, “plan my week”, “plan next week”, “weekly review”.
+- **Ask:** “how do I stop skipping the gym?” goes to Claude.
+
+Speech is transcribed on your machine (faster-whisper). Longer notes are understood by Claude (for `AI_USERS`,
+up to `AI_PARSE_DAILY_LIMIT` a day); short ones, and everything when Claude isn't available, are understood by
+simple rules in `understand.py`. A task with a day and time is pinned there; one with just a day is planned on
+that day (before life areas take the time); a part of the day (“evening”) is respected.
+
 ## Daily use
 
 | Command | What it does |
 |---|---|
-| send text or a 🎙️ voice note | Adds tasks (a voice note can hold several) |
-| say or type “done 2 and 5” | Marks those /list numbers complete after you confirm; they move to ✅ Completed and leave your schedule |
+| send text or a 🎙️ voice note | See *Voice first* above |
 | `/today` | Today's plan. Tap a block to mark ✅ done · 🌓 partly · ❌ skipped |
 | `/now` | What to do right now, and what's next |
 | `/briefs on` | Morning, afternoon and evening check-ins, each with a short note from Claude |
@@ -140,7 +159,8 @@ reached, briefs and reviews still go out, without the coaching part.
 | `BOT_TOKEN` | — | Telegram bot token (required) |
 | `PLANNER_TZ` | `Europe/London` | Timezone for briefs and weekly jobs |
 | `AI_USERS` | — | Comma-separated Telegram user IDs allowed to use Claude (briefs' notes, review, /coach). Nobody else can run up your bill |
-| `AI_DAILY_LIMIT` | `25` | Max Claude calls per user per day |
+| `AI_DAILY_LIMIT` | `25` | Max Claude coaching calls (briefs, review, /coach) per user per day |
+| `AI_PARSE_DAILY_LIMIT` | `80` | Max voice notes/messages per user per day understood by Claude; after that, simple rules |
 | `MAX_VOICE_SECONDS` | `180` | Longer voice notes are refused (no transcription) |
 | `WHISPER_MODEL` | `small` | Voice transcription model (`base` is faster, `medium` more accurate) |
 

@@ -101,3 +101,56 @@ def test_personal_tasks_avoid_pre_work_gap():
     plan = build_plan(MONDAY, merge_life(None), tasks, [])
     item = next(i for d in plan["days"] for i in d["items"] if i.get("task_id") == 2)
     assert item["start"] >= "10:00"
+
+
+def _task(i, title, cat, **kw):
+    return {"id": i, "title": title, "done": False, "priority": "medium",
+            "duration_minutes": kw.pop("minutes", 60), "category": cat, "deadline": None, **kw}
+
+
+def _find(plan, task_id):
+    for d in plan["days"]:
+        for i in d["items"]:
+            if i.get("task_id") == task_id:
+                return d["date"], i["start"], i["end"]
+        for w in d["work_list"]:
+            if w["task_id"] == task_id:
+                return d["date"], "work list", None
+    return None
+
+
+def test_task_with_day_and_time_is_pinned():
+    tasks = [_task(1, "Dentist", "personal", minutes=45, day="2026-12-10", time="15:00")]
+    plan = build_plan(MONDAY, merge_life(None), tasks, [])
+    assert _find(plan, 1) == ("2026-12-10", "15:00", "15:45")
+
+
+def test_task_with_day_and_part():
+    tasks = [_task(1, "Gym bag", "personal", minutes=30, day="2026-12-09", part="morning")]
+    plan = build_plan(MONDAY, merge_life(None), tasks, [])
+    date_, start, _ = _find(plan, 1)
+    assert date_ == "2026-12-09" and start < "12:00"
+
+
+def test_personal_task_on_chosen_day():
+    tasks = [_task(1, "Fix bike", "personal", minutes=90, day="2026-12-12")]
+    plan = build_plan(MONDAY, merge_life(None), tasks, [])
+    assert _find(plan, 1)[0] == "2026-12-12"
+
+
+def test_work_task_on_chosen_day_goes_on_that_work_list():
+    tasks = [_task(1, "Budget", "deep", minutes=120, day="2026-12-11")]
+    plan = build_plan(MONDAY, merge_life(None), tasks, [])
+    assert _find(plan, 1) == ("2026-12-11", "work list", None)
+
+
+def test_task_for_a_later_week_is_left_out_quietly():
+    tasks = [_task(1, "Passport", "personal", day="2027-01-20")]
+    plan = build_plan(MONDAY, merge_life(None), tasks, [])
+    assert _find(plan, 1) is None and plan["overflow"] == []
+
+
+def test_stale_day_is_planned_as_flexible():
+    tasks = [_task(1, "Return parcel", "personal", day="2026-12-01")]
+    plan = build_plan(MONDAY, merge_life(None), tasks, [])
+    assert _find(plan, 1) is not None

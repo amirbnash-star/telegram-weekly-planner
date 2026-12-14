@@ -38,7 +38,7 @@ def _get_client():
     return _client
 
 
-async def _call(prompt, effort, max_tokens, schema=None):
+async def _call(prompt, effort, max_tokens, schema=None, system=SYSTEM):
     output_config = {"effort": effort}
     if schema:
         output_config["format"] = {"type": "json_schema", "schema": schema}
@@ -48,7 +48,7 @@ async def _call(prompt, effort, max_tokens, schema=None):
             max_tokens=max_tokens,
             betas=_BETAS,
             fallbacks="default",
-            system=SYSTEM,
+            system=system,
             output_config=output_config,
             messages=[{"role": "user", "content": prompt}],
         )
@@ -150,3 +150,72 @@ async def ask(question, context):
         f"My current plan and settings (JSON):\n{json.dumps(context, ensure_ascii=False, indent=1)}"
     )
     return await _call(prompt, effort="medium", max_tokens=8000)
+
+
+# ─── voice notes → actions ───────────────────────────────────────────────────
+
+PARSE_SYSTEM = """You read what the user of a weekly-planner Telegram bot said (a voice note transcribed by
+Whisper, so expect small transcription mistakes, or a typed message) and turn it into actions for the bot.
+Only use what they actually said. Leave a field empty ("" / 0 / []) when they did not say it; the bot will
+ask them. Never invent details."""
+
+_ACTION = {
+    "type": "object",
+    "properties": {
+        "type": {"type": "string", "enum": ["add_task", "add_event", "complete", "delete", "update",
+                                            "command", "question", "unclear"]},
+        "title": {"type": "string", "description": "add_task/add_event: short title in their words, without the date, time, length or priority words."},
+        "numbers": {"type": "array", "items": {"type": "integer"}, "description": "complete/delete/update: task numbers from the list."},
+        "priority": {"type": "string", "enum": ["", "high", "medium", "low"]},
+        "minutes": {"type": "integer", "description": "How long it takes, if they said. 0 if not."},
+        "category": {"type": "string", "enum": ["", "deep", "review", "planning", "calls", "admin", "personal", "side"]},
+        "day": {"type": "string", "description": "YYYY-MM-DD they want to do it, or ''."},
+        "time": {"type": "string", "description": "HH:MM (24h) start time, or ''."},
+        "end_time": {"type": "string", "description": "add_event: HH:MM end time, or ''."},
+        "part": {"type": "string", "enum": ["", "morning", "afternoon", "evening"]},
+        "deadline": {"type": "string", "description": "YYYY-MM-DD it must be done by, or ''."},
+        "command": {"type": "string", "enum": ["", "list", "today", "now", "plan", "plan_next", "review",
+                                               "briefs_on", "briefs_off", "help"]},
+        "question": {"type": "string"},
+    },
+    "required": ["type", "title", "numbers", "priority", "minutes", "category", "day", "time",
+                 "end_time", "part", "deadline", "command", "question"],
+    "additionalProperties": False,
+}
+PARSE_SCHEMA = {
+    "type": "object",
+    "properties": {"actions": {"type": "array", "items": _ACTION}},
+    "required": ["actions"],
+    "additionalProperties": False,
+}
+
+
+async def parse_request(text, context):
+    """List of action dicts for what the user said, or None if Claude can't be used."""
+    prompt = (
+        f"Now: {context['now']}. The next 14 days: {context['dates']}.\n"
+        f"Their task list (number. title):\n{context['tasks'] or '(empty)'}\n\n"
+        "Action types:\n"
+        "- add_task: one per separate thing to do. day/time/part: when they want to do it "
+        "(\"tomorrow evening\", \"Friday at 3\" → 15:00; a bare hour 1-7 means pm). deadline: \"by/before/due\". "
+        "priority: high for urgent/asap/important, low for no rush. category only if clear: deep = focused work, "
+        "review, planning, calls = work calls/meetings, admin = work email/paperwork, personal = home, errands, "
+        "health, friends, family, chores; side = their side project.\n"
+        "- add_event: an appointment with a start and an end (or a length: compute end_time).\n"
+        "- complete: tasks they say are done, by number or by name (\"I called the bank\" → that task's number).\n"
+        "- delete: tasks to remove from the list.\n"
+        "- update: change tasks in numbers; fill only the fields to change.\n"
+        "- command: list = show tasks, today = today's plan, now = what to do now, plan = re-plan the week, "
+        "plan_next = plan next week, review = weekly review, briefs_on/briefs_off, help.\n"
+        "- question: they ask for advice; put it in question.\n"
+        "- unclear: none of these.\n\n"
+        f"What they said:\n\"\"\"{text}\"\"\""
+    )
+    out = await _call(prompt, effort="low", max_tokens=4000, schema=PARSE_SCHEMA, system=PARSE_SYSTEM)
+    if not out:
+        return None
+    try:
+        return json.loads(out)["actions"]
+    except (json.JSONDecodeError, KeyError, TypeError):
+        logger.warning("Claude parse: invalid JSON")
+        return None

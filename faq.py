@@ -2,22 +2,55 @@
 
 # (key, button label, page text in Telegram HTML). Keep each page under ~3500 chars.
 TOPICS = [
+    ("voice", "🎙️ Just talk", """<b>🎙️ Just talk</b>
+Hold 🎙️ and say it the way you'd tell a friend. Typing works the same way.
+
+<b>Add &amp; plan</b>
+“Call the plumber tomorrow at 9, it's urgent, and book a haircut Saturday afternoon”
+→ 2 tasks, with what you said already filled in.
+Then I ask only what's missing, one question at a time:
+priority → how long → what kind → when.
+Answer by voice (“high”, “about 45 minutes”, “personal”, “Friday evening”), by typing, or tap a button.
+Several at once works: “low, half an hour, any time”.
+“skip” skips a question · “just plan it” stops the questions and uses defaults.
+When the questions are done I re-plan your week and tell you where each task went.
+
+<b>Appointments</b>  “Dentist on Friday from 2 to 3” → pinned in your plan.
+
+<b>Finish or remove</b>
+“done 2 and 5” · “I called the bank” · “delete 3”
+I show which tasks I mean, then you say “yes” or “no”.
+
+<b>Change</b>
+“make 3 high priority” · “move 4 to Friday” · “task 2 takes two hours”
+
+<b>Look</b>
+“show my list” · “what's on today” · “what now” · “plan my week” · “plan next week” · “weekly review” · “turn on briefs”
+
+<b>Ask</b>  “how do I stop skipping the gym?” → Claude answers.
+
+<b>Oops?</b> Tap ↩️ Undo under what I added.
+
+<i>“at 3” means 3 pm. If you don't say what kind of task it is, it's personal and gets its own time slot; say “work” to put it on a day's work list. Longer notes are understood by Claude (80 a day); short ones are understood on this machine.</i>"""),
+
     ("tasks", "➕ Adding tasks", """<b>➕ Adding tasks</b>
 
-<b>Type it:</b> send any message, e.g. <code>Call the dentist</code>
-<b>Say it:</b> hold 🎙️ and talk. One note can hold several tasks:
-“call the bank, email the landlord and then finish the report” → 3 tasks.
-You'll see what I heard and can tap <b>Add all</b>, <b>Keep as one task</b> or <b>Cancel</b>.
+<b>Say it:</b> hold 🎙️ and talk. One note can hold several tasks, with details:
+“call the bank tomorrow at 10, email the landlord and finish the report by Thursday” → 3 tasks.
+<b>Type it:</b> send the same as a message.
+Tap ↩️ <b>Undo</b> if I got it wrong.
 
-Then 3 quick taps for each task:
+Then I ask only what you didn't say (answer by voice, typing or a button):
 1. <b>Priority</b> 🔴 high · 🟡 medium · 🟢 low
-2. <b>Duration</b> 30 min · 1h · 2h · 3h+
+2. <b>How long</b> 15 min … 3 h, or say any length
 3. <b>Type</b> — this decides <i>where</i> it goes in your week:
    💼 Deep · 📋 Review · 🗂️ Planning · 📞 Calls · 📧 Admin → your <b>work list</b> during work hours
    🏠 Personal → its own slot after work or at the weekend
    🛠 Side project → attached to your side-project time
+4. <b>When</b> — a day, a day and time (“Friday at 3”), a part of the day, or “any time”
 
-<b>Also:</b> <code>/add Buy milk</code> works the same as typing.
+Then the week is re-planned and I tell you where each task went.
+More things to say: <b>🎙️ Just talk</b>.
 Tip: start voice notes with the action — “call…”, “book…”, “finish…”.
 Finished tasks? Say <i>“done 2 and 5”</i> — see <b>✏️ Change / remove tasks</b>."""),
 
@@ -212,7 +245,7 @@ def page(key):
 def find(word):
     """Map a word after /faq (e.g. 'areas', 'voice') to a topic key."""
     word = word.lower()
-    aliases = {"voice": "tasks", "add": "tasks", "remove": "edit", "delete": "edit", "change": "edit",
+    aliases = {"talk": "voice", "say": "voice", "speak": "voice", "add": "tasks", "remove": "edit", "delete": "edit", "change": "edit",
                "today": "day", "now": "day", "plan": "week", "work": "fixed", "routine": "fixed",
                "routines": "fixed", "claude": "review", "coach": "review", "set": "settings", "help": "trouble"}
     if word in _BY_KEY:
