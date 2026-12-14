@@ -220,6 +220,9 @@ Undo an applied suggestion by changing it back with /area.
 <code>/set day_end 23:00</code> — nothing is planned after this
 <code>/set buffer 10</code> — minutes kept free after each block (0–60)
 
+<b>Where you are</b>
+<code>/timezone Lisbon</code> — plans, briefs and “tomorrow” follow your clock. /timezone shows the current one. Travelling? Change it, then /plan.
+
 <b>Elsewhere</b>
 Work hours &amp; routines → /fixed
 Life areas &amp; targets → /areas
@@ -236,7 +239,7 @@ All changes apply the next time you /plan."""),
 <b>No coaching note in briefs?</b> Claude couldn't be reached, or the daily limit (25 Claude replies) is used up. The brief still came.
 <b>Voice note refused?</b> Max 3 minutes per note — split long ones.
 <b>Buttons say “expired”?</b> Send the command again (e.g. /review).
-<b>Briefs not arriving?</b> <code>/briefs on</code>, and check the times with /briefs.
+<b>Briefs not arriving?</b> <code>/briefs on</code>, and check the times with /briefs. Wrong hour? /timezone.
 
 Commands menu: tap the <b>/</b> or ☰ Menu button next to the message box.
 This FAQ: /faq or /help any time."""),
