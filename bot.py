@@ -17,6 +17,7 @@ from datetime import date, datetime, timedelta, time as dtime
 from zoneinfo import ZoneInfo
 import coach
 import faq
+import journal
 import life
 import understand
 import voice
@@ -68,6 +69,7 @@ VOICE_PER_HOUR    = 20                  # voice notes per user per hour
 AI_USERS       = {int(x) for x in os.environ.get("AI_USERS", "").replace(" ", "").split(",") if x}
 AI_DAILY_LIMIT = int(os.environ.get("AI_DAILY_LIMIT", "25"))
 AI_PARSE_DAILY_LIMIT = int(os.environ.get("AI_PARSE_DAILY_LIMIT", "80"))   # voice notes understood by Claude
+AI_JOURNAL_DAILY_LIMIT = int(os.environ.get("AI_JOURNAL_DAILY_LIMIT", "20"))   # journal replies from Claude
 MAX_QUESTION_CHARS = 500
 # ──────────────────────────────────────────────────────────────────────────────
 
@@ -273,6 +275,7 @@ HELP_TEXT = (
     "<b>Every day</b>\n"
     "/today — today's plan, tap to tick things off\n"
     "/now — what to do right now, and what's next\n"
+    "/journal — say how it's going; I help you reset and spot patterns\n"
     "/briefs on — morning, afternoon and evening check-ins with coaching from Claude\n\n"
     "<b>Every week</b>\n"
     "/plan — plan the week: work hours, partner, family, exercise, side project, down time\n"
@@ -363,7 +366,9 @@ async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ob = context.user_data.get("ob", {})
-    if ob.get("step") in OB_QUESTIONS:
+    if journal.is_crisis(update.message.text):      # whatever else we were waiting for
+        await journal_entry(update.message, update.effective_user.id, update.message.text)
+    elif ob.get("step") in OB_QUESTIONS:
         await handle_onboarding_input(update, context)
     elif context.user_data.get("awaiting") == "reflection":
         await finish_review(update.message, update.effective_user.id, context.user_data,
@@ -518,7 +523,7 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     finally:
         os.remove(path)
 
-    if context.user_data.get("awaiting") == "reflection":
+    if context.user_data.get("awaiting") == "reflection" and not journal.is_crisis(text):
         await status.edit_text(f"🎙️ “{text}”")
         await finish_review(msg, update.effective_user.id, context.user_data, text)
         return
@@ -935,6 +940,9 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif data == "noop":
         pass
+
+    elif data.startswith("jr:"):
+        await journal_callback(query, user_id, data)
 
     elif data.startswith("vd:"):
         await resolve_confirm(query.edit_message_text, user_id, context, data.split(":")[1])
@@ -1630,13 +1638,15 @@ async def run_actions(update, context, actions, text):
             await run_command(update, context, a["command"])
         elif a["type"] == "question":
             await coach_answer(msg, user_id, a["question"][:MAX_QUESTION_CHARS])
+    if any(a["type"] == "journal" for a in actions):
+        await journal_entry(msg, user_id, text)
 
     if created or context.user_data.get("ask", {}).get("field"):
         await ask_next(user_id, context)
     elif replan:
         make_plan(user_id)
         await msg.reply_text("🗓️ Plan updated — /today or /plan to see it.")
-    if not (lines or done_nums or del_nums or any(a["type"] in ("command", "question") for a in actions)):
+    if not (lines or done_nums or del_nums or any(a["type"] in ("command", "question", "journal") for a in actions)):
         await msg.reply_text("🤷 I didn't catch a task or a command in that. Try again, or /faq voice "
                              "for what you can say.")
 
@@ -1681,6 +1691,23 @@ async def process_input(update, context, text):
     ud = context.user_data
     today = now_local().date()
 
+    # 0. the journal: never let a hard moment turn into a task
+    if journal.is_crisis(text):
+        ud.pop("journal_until", None)
+        await journal_entry(msg, user_id, text)
+        return
+    if ud.get("journal_until") and now_local() <= ud["journal_until"]:
+        ud.pop("journal_until")
+        await journal_entry(msg, user_id, journal.strip_prefix(text) or text)
+        return
+    ud.pop("journal_until", None)
+    if jcmd := journal.command(text):
+        await run_journal(msg, user_id, ud, jcmd)
+        return
+    if said := journal.strip_prefix(text):
+        await journal_entry(msg, user_id, said)
+        return
+
     # 1. a yes/no we're waiting for
     if ud.get("confirm") and (yn := understand.yes_no(text)) is not None:
         await resolve_confirm(msg.reply_text, user_id, context, "yes" if yn else "no")
@@ -1717,6 +1744,9 @@ async def process_input(update, context, text):
         raw = await coach.parse_request(text, parse_context(user_id))
         if raw is not None:
             actions = understand.clean_ai_actions(raw, len(load_tasks(user_id)), today)
+    if actions is None and journal.sounds_like_feeling(text):
+        await journal_entry(msg, user_id, text)
+        return
     if actions is None:
         actions = understand.local_actions(text, today, voice.split_tasks)
     await run_actions(update, context, actions, text)
@@ -1730,12 +1760,13 @@ _ai_usage = defaultdict(int)   # (user_id, date, kind) → Claude calls today
 def ai_allowed(user_id, kind="coach"):
     """True (and counts one call) if this user may use Claude right now.
 
-    kind 'coach' (briefs, reviews, questions) and 'parse' (understanding voice notes) have separate limits.
+    kind 'coach' (briefs, reviews, questions), 'parse' (understanding voice notes) and 'journal' have separate limits.
     """
     if user_id not in AI_USERS:
         return False
     key = (user_id, datetime.now().date(), kind)
-    if _ai_usage[key] >= (AI_DAILY_LIMIT if kind == "coach" else AI_PARSE_DAILY_LIMIT):
+    limit = {"coach": AI_DAILY_LIMIT, "parse": AI_PARSE_DAILY_LIMIT, "journal": AI_JOURNAL_DAILY_LIMIT}[kind]
+    if _ai_usage[key] >= limit:
         logger.warning("Claude daily %s limit reached for %s", kind, user_id)
         return False
     _ai_usage[key] += 1
@@ -2281,6 +2312,8 @@ async def finish_review(message, user_id, user_data, reflection):
         "plan_stats": life.week_stats({"days": week_days(user_id, monday)}),
         "my_ratings": {labels.get(k, k): v for k, v in rv["ratings"].items()},
         "my_reflection": reflection or "",
+        "my_journal_this_week": journal.for_claude([e for e in journal.between(load_journal(user_id), monday, monday + timedelta(days=6))
+                                                    if not journal.is_crisis(e["text"])], limit=20),
         "work_tasks_planned_this_week": [{"title": t["title"], "done": bool(t.get("done"))}
                                          for t in tasks if t["id"] in week_ids],
         "open_tasks": len([t for t in tasks if not t.get("done")]),
@@ -2381,6 +2414,174 @@ async def coach_answer(message, user_id, question):
     await status.edit_text(answer or "I couldn't reach Claude right now — try again in a bit.")
 
 
+# ─── ADHD JOURNAL ─────────────────────────────────────────────────────────────
+
+def load_journal(user_id):
+    path = _path(user_id, "journal")
+    return json.load(open(path)) if os.path.exists(path) else []
+
+
+def save_journal(user_id, entries):
+    _atomic_write(_path(user_id, "journal"), entries, indent=1, ensure_ascii=False)
+
+
+def load_journal_weeks(user_id):
+    path = _path(user_id, "journal_weeks")
+    return json.load(open(path)) if os.path.exists(path) else []
+
+
+def journal_keyboard(entry):
+    rows = []
+    if entry["next_step"] and not entry.get("task_id"):
+        rows.append([InlineKeyboardButton("➕ Add that step to today", callback_data=f"jr:add:{entry['id']}")])
+    rows.append([InlineKeyboardButton("🗑 Delete entry", callback_data=f"jr:del:{entry['id']}")])
+    return InlineKeyboardMarkup(rows)
+
+
+def fmt_journal_reply(entry):
+    text = "📔 " + (esc(entry["reply"]) if entry["reply"] else "Saved to your journal.")
+    if entry["next_step"]:
+        mins = f" ({fmt_duration(entry['minutes'])})" if entry["minutes"] else ""
+        text += f"\n\n👣 <b>{esc(entry['next_step'])}</b>{mins}"
+    return text
+
+
+async def journal_entry(message, user_id, text):
+    """Save what was said first, then answer it. The entry is kept even if Claude can't be reached."""
+    now = now_local()
+    entries = load_journal(user_id)
+    entry = journal.new_entry(entries, text, now)
+    save_journal(user_id, entries + [entry])
+    if journal.is_crisis(text):
+        await message.reply_text(journal.CRISIS_TEXT, parse_mode="HTML", reply_markup=journal_keyboard(entry))
+        return
+    if not ai_allowed(user_id, "journal"):
+        await message.reply_text(fmt_journal_reply(entry), parse_mode="HTML", reply_markup=journal_keyboard(entry))
+        return
+    status = await message.reply_text("📔 …")
+    day = get_day(user_id, now.date()) or {"items": []}
+    ctx = {
+        "now": now.strftime("%A %Y-%m-%d %H:%M"),
+        "recent_entries": journal.for_claude(journal.last_days(entries, now.date(), 14), limit=10),
+        "today": [{"time": f"{i['start']}-{i['end']}", "what": i["title"], "status": i.get("status")} for i in day["items"]],
+        "open_tasks": [t["title"] for t in load_tasks(user_id) if not t.get("done")][:15],
+    }
+    ai = await coach.journal_reply(entry["text"], ctx)
+    if ai:
+        entries = load_journal(user_id)      # it may have changed while Claude was thinking
+        full = journal.new_entry([], text, now, ai) | {"id": entry["id"]}
+        entries = [full if e["id"] == entry["id"] else e for e in entries]
+        save_journal(user_id, entries)
+        entry = full
+    await status.edit_text(fmt_journal_reply(entry), parse_mode="HTML", reply_markup=journal_keyboard(entry))
+
+
+def fmt_journal_log(entries, n=7):
+    if not entries:
+        return "📔 Your journal is empty. Send /journal, then talk."
+    lines = [f"📔 <b>Last {min(n, len(entries))} of {len(entries)} entries</b>"]
+    for e in entries[-n:]:
+        when = datetime.fromisoformat(e["at"]).strftime("%a %-d %b, %H:%M")
+        said = e["text"] if len(e["text"]) <= 220 else e["text"][:220].rstrip() + "…"
+        tags = " · ".join(journal.STRUGGLES[s] for s in e["struggles"])
+        lines.append(f"<b>{e['id']}.</b> {when}\n{esc(said)}" + (f"\n<i>{esc(tags)}</i>" if tags else ""))
+    return "\n\n".join(lines) + "\n\n<code>/journal delete 3</code> removes entry 3."
+
+
+async def journal_week_text(user_id):
+    """This week's patterns and advice for the week ahead. None if there is nothing to say."""
+    today = now_local().date()
+    week = journal.last_days(load_journal(user_id), today)
+    if not week:
+        return None
+    st = journal.stats(week)
+    avg = " · ".join(f"{k} {st[k]}/5" for k in ("mood", "energy", "focus") if st[k])
+    head = f"📔 <b>Your journal week</b>\n{st['entries']} {'entry' if st['entries'] == 1 else 'entries'} on {st['days']} {'day' if st['days'] == 1 else 'days'}" + (f"\nAverage {avg}" if avg else "")
+    if st["struggles"]:
+        head += "\nMost often: " + ", ".join(f"{journal.STRUGGLES[s]} ({c})" for s, c in st["struggles"][:3])
+    parts = [head]
+    # crisis entries are answered with people to call, not analysed
+    for_ai = [e for e in week if not journal.is_crisis(e["text"])]
+    result = None
+    if for_ai and ai_allowed(user_id):
+        soon = (today + timedelta(days=8)).isoformat()
+        past = load_journal_weeks(user_id)
+        result = await coach.journal_week({
+            "today": today.strftime("%A %Y-%m-%d"), "stats": st, "entries": journal.for_claude(for_ai),
+            "plan_last_7_days": recent_stats(user_id),
+            "due_soon": [{"title": t["title"], "deadline": t["deadline"]} for t in load_tasks(user_id)
+                         if not t.get("done") and t.get("deadline") and t["deadline"] <= soon][:15],
+            "last_recommendations": past[-1]["result"]["next_week"] if past else [],
+        })
+        if result:
+            _atomic_write(_path(user_id, "journal_weeks"), (past + [{"on": today.isoformat(), "result": result}])[-26:],
+                          indent=1, ensure_ascii=False)
+    if result:
+        for title, key in (("🔎 <b>What I noticed</b>", "noticed"), ("🌱 <b>What helped</b>", "worked"),
+                           ("🧭 <b>For the week ahead</b>", "next_week")):
+            if result.get(key):
+                parts.append(title + "\n" + "\n".join(f"• {esc(x)}" for x in result[key]))
+        if result.get("watch_for"):
+            parts.append("⚠️ <b>Watch for</b>\n" + esc(result["watch_for"]))
+    elif for_ai:
+        parts.append("I couldn't get recommendations from Claude this time. Try <code>/journal week</code> later.")
+    if any(journal.is_crisis(e["text"]) for e in week):
+        parts.append("💛 You had a very hard moment this week. Samaritans are there any time on <b>116 123</b>.")
+    return "\n\n".join(parts)
+
+
+async def run_journal(message, user_id, user_data, cmd):
+    if cmd == "log":
+        await reply_long(message.reply_text, fmt_journal_log(load_journal(user_id)))
+    elif cmd == "week":
+        status = await message.reply_text("📔 Reading your week…")
+        text = await journal_week_text(user_id)
+        await status.delete()
+        await reply_long(message.reply_text, text or "📔 No journal entries in the last 7 days. Send /journal, then talk.")
+    else:
+        user_data["journal_until"] = now_local() + timedelta(minutes=journal.MODE_MINUTES)
+        await message.reply_text("📔 I'm listening. Send a voice note or type: what's going on, and how does it feel?")
+
+
+async def cmd_journal(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    register_user(user_id)
+    msg, args = update.message, context.args
+    context.user_data.pop("journal_until", None)
+    if not args:
+        await run_journal(msg, user_id, context.user_data, "write")
+    elif len(args) == 1 and args[0].lower() in ("log", "week"):
+        await run_journal(msg, user_id, context.user_data, args[0].lower())
+    elif len(args) == 2 and args[0].lower() == "delete" and args[1].isdigit():
+        entries = load_journal(user_id)
+        keep = [e for e in entries if e["id"] != int(args[1])]
+        save_journal(user_id, keep)
+        await msg.reply_text("🗑 Deleted." if len(keep) < len(entries) else "There's no entry with that number. See /journal log.")
+    else:
+        await journal_entry(msg, user_id, " ".join(args))
+
+
+async def journal_callback(query, user_id, data):
+    _, act, eid = data.split(":")
+    entries = load_journal(user_id)
+    entry = next((e for e in entries if e["id"] == int(eid)), None)
+    if not entry:
+        await query.edit_message_reply_markup(reply_markup=None)
+        return
+    if act == "del":
+        save_journal(user_id, [e for e in entries if e["id"] != entry["id"]])
+        await query.edit_message_text("🗑 Entry deleted.")
+    elif act == "add" and entry["next_step"] and not entry.get("task_id"):
+        fields = {"when": {"day": now_local().date().isoformat()}}
+        if entry["minutes"]:
+            fields["minutes"] = entry["minutes"]
+        entry["task_id"], _ = _create_task(user_id, entry["next_step"], fields)
+        save_journal(user_id, entries)
+        make_plan(user_id)
+        await query.edit_message_text(fmt_journal_reply(entry) + "\n\n✅ Added to today.", parse_mode="HTML",
+                                      reply_markup=journal_keyboard(entry))
+
+
 async def weekly_plan_job(context: ContextTypes.DEFAULT_TYPE):
     """Sunday evening: plan next week for everyone and send it."""
     for user_id in get_all_users():
@@ -2390,6 +2591,8 @@ async def weekly_plan_job(context: ContextTypes.DEFAULT_TYPE):
                                            parse_mode="HTML")
             await reply_long(lambda *a, **kw: context.bot.send_message(user_id, *a, **kw),
                              format_plan(user_id, plan))
+            if text := await journal_week_text(user_id):
+                await reply_long(lambda *a, **kw: context.bot.send_message(user_id, *a, **kw), text)
         except Exception as e:
             logger.warning(f"Failed to send weekly plan to {user_id}: {e}")
 
@@ -2472,6 +2675,7 @@ def main():
     app.add_handler(CommandHandler("briefs",    cmd_briefs))
     app.add_handler(CommandHandler("review",    cmd_review))
     app.add_handler(CommandHandler("coach",     cmd_coach))
+    app.add_handler(CommandHandler("journal",   cmd_journal))
     app.add_handler(CallbackQueryHandler(handle_callback))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_voice))
@@ -2491,6 +2695,7 @@ def main():
             ("faq",      "❓ How everything works: add, change, remove"),
             ("today",    "Today's plan — tap to tick things off"),
             ("now",      "What should I do right now?"),
+            ("journal",  "Talk through how it's going; get help resetting"),
             ("plan",     "Plan the week (add 'next' for next week)"),
             ("list",     "View all your tasks"),
             ("review",   "Weekly review + Claude's suggestions"),

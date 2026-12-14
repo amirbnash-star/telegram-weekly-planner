@@ -383,7 +383,7 @@ def local_actions(text, today, split_fn):
 
 # ─── checking Claude's actions ───────────────────────────────────────────────
 
-ACTION_TYPES = {"add_task", "add_event", "complete", "delete", "update", "command", "question", "unclear"}
+ACTION_TYPES = {"add_task", "add_event", "complete", "delete", "update", "command", "question", "journal", "unclear"}
 COMMANDS = {"list", "today", "now", "plan", "plan_next", "review", "briefs_on", "briefs_off", "help"}
 _TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 
