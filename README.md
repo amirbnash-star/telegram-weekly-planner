@@ -139,6 +139,12 @@ next week's plan arrives on Sunday at 20:00.
 A buffer (10 min by default) is kept after every block for transitions.
 Re-planning in the middle of a day keeps whatever you've already marked.
 
+## Your data
+
+`/mydata` shows what the bot has stored about you, sends you a copy as a JSON file, and can delete all of it
+(after a confirmation). Deleting also stops check-ins. It doesn't remove Telegram messages, text already sent to
+Claude, or backups made by whoever runs the bot.
+
 ## Settings
 
 | Command | Example |

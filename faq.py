@@ -110,7 +110,7 @@ A short reply fitted to that moment, and often one tiny next step. Tap ➕ to pu
 🗑 under the reply, or <code>/journal delete 3</code>
 
 <b>Privacy</b>
-Voice notes are turned into text on the computer running this bot, and entries are stored there. The text is sent to Claude to write replies (up to 20 a day) and the weekly summary.
+Voice notes are turned into text on the computer running this bot, and entries are stored there. The text is sent to Claude to write replies (up to 20 a day) and the weekly summary. See, download or delete everything: /mydata
 
 <i>This is a thinking aid. It can't diagnose ADHD or advise on medication. If you're in crisis: 999 in danger, Samaritans 116 123, NHS 111.</i>"""),
 
@@ -267,7 +267,7 @@ def page(key):
 def find(word):
     """Map a word after /faq (e.g. 'areas', 'voice') to a topic key."""
     word = word.lower()
-    aliases = {"diary": "journal", "feelings": "journal", "talk": "voice", "say": "voice", "speak": "voice", "add": "tasks", "remove": "edit", "delete": "edit", "change": "edit",
+    aliases = {"diary": "journal", "privacy": "journal", "data": "journal", "feelings": "journal", "talk": "voice", "say": "voice", "speak": "voice", "add": "tasks", "remove": "edit", "delete": "edit", "change": "edit",
                "today": "day", "now": "day", "plan": "week", "work": "fixed", "routine": "fixed",
                "routines": "fixed", "claude": "review", "coach": "review", "set": "settings", "help": "trouble"}
     if word in _BY_KEY:

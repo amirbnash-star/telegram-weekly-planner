@@ -16,6 +16,7 @@ from collections import defaultdict
 from datetime import date, datetime, timedelta, time as dtime
 from zoneinfo import ZoneInfo
 import coach
+import mydata
 import faq
 import journal
 import life
@@ -111,6 +112,11 @@ def register_user(user_id):
     if user_id not in users:
         users.append(user_id)
         _atomic_write(path, users)
+
+def unregister_user(user_id):
+    users = get_all_users()
+    if user_id in users:
+        _atomic_write(_users_path(), [u for u in users if u != user_id])
 
 def get_all_users():
     path = _users_path()
@@ -2513,6 +2519,8 @@ async def journal_week_text(user_id):
                          if not t.get("done") and t.get("deadline") and t["deadline"] <= soon][:15],
             "last_recommendations": past[-1]["result"]["next_week"] if past else [],
         })
+        if not load_journal(user_id):       # deleted while Claude was thinking: don't write it back
+            return None
         if result:
             _atomic_write(_path(user_id, "journal_weeks"), (past + [{"on": today.isoformat(), "result": result}])[-26:],
                           indent=1, ensure_ascii=False)
@@ -2585,6 +2593,8 @@ async def journal_callback(query, user_id, data):
 async def weekly_plan_job(context: ContextTypes.DEFAULT_TYPE):
     """Sunday evening: plan next week for everyone and send it."""
     for user_id in get_all_users():
+        if user_id not in get_all_users():     # deleted their data since this job started
+            continue
         try:
             plan = make_plan(user_id, life.next_monday(now_local().date()))
             await context.bot.send_message(chat_id=user_id, text="🗓️ <b>Sunday check-in!</b> Here's next week:",
@@ -2595,6 +2605,85 @@ async def weekly_plan_job(context: ContextTypes.DEFAULT_TYPE):
                 await reply_long(lambda *a, **kw: context.bot.send_message(user_id, *a, **kw), text)
         except Exception as e:
             logger.warning(f"Failed to send weekly plan to {user_id}: {e}")
+
+
+# ─── MY DATA ──────────────────────────────────────────────────────────────────
+
+def mydata_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("📥 Download a copy", callback_data="md:get")],
+        [InlineKeyboardButton("🗑 Delete everything", callback_data="md:ask")],
+    ])
+
+
+def mydata_text(user_id):
+    stored = mydata.summary(mydata.collect(DATA_DIR, user_id))
+    if user_id in get_all_users():
+        stored.append("your Telegram ID")
+    if not stored:
+        return None
+    ai = ("<b>Claude is on for your account.</b> To answer you, the bot sends Claude what you write or say, with "
+          "related tasks, plans, reviews and journal entries."
+          if user_id in AI_USERS else
+          "<b>Claude is off for your account.</b> Nothing you write is sent to it.")
+    return ("🔐 <b>Your data</b>\n\n<b>Stored on the computer running this bot:</b>\n"
+            + "\n".join(f"• {line}" for line in stored)
+            + "\n\nVoice notes are turned into text there, then the audio is deleted.\n\n" + ai)
+
+
+async def cmd_mydata(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text = mydata_text(update.effective_user.id)
+    await update.message.reply_text(text or MYDATA_NONE, parse_mode="HTML",
+                                    reply_markup=mydata_keyboard() if text else None)
+
+
+MYDATA_NONE = "🔐 I have nothing stored about you. Send /start to set up a planner."
+
+
+def erase_user(user_id, context):
+    """Forget this person: files, registration, scheduled messages and anything half-finished."""
+    unregister_user(user_id)
+    mydata.erase(DATA_DIR, user_id)
+    schedule_user_jobs(context.job_queue, user_id)     # no settings left, so this only cancels
+    context.user_data.clear()
+    _voice_times.pop(user_id, None)
+    # _ai_usage stays until restart: deleting must not reset today's Claude limit
+
+
+async def mydata_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query   = update.callback_query
+    user_id = query.from_user.id
+    act     = query.data.split(":")[1]
+    await query.answer()
+    if act == "get":
+        data = mydata.collect(DATA_DIR, user_id)
+        if not data and user_id not in get_all_users():
+            await query.edit_message_text(MYDATA_NONE)
+            return
+        now = now_local()
+        # to the person, not the chat: the button may have been tapped in a group
+        await context.bot.send_document(
+            chat_id=user_id, document=mydata.export_bytes(data, user_id, now.isoformat(timespec="seconds")),
+            filename=f"planner-data-{now.date().isoformat()}.json",
+            caption="📥 Everything the planner has stored about you. It opens in any text editor.")
+    elif act == "ask":
+        await query.edit_message_text(
+            "🗑 <b>Delete everything?</b>\n\nYour tasks, plans, reviews, journal and settings will be gone, and "
+            "check-ins will stop. <b>This can't be undone.</b>\n\n"
+            "It doesn't remove the messages in this chat, text already sent to Claude, or backups made by "
+            "whoever runs this bot.",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("Keep my data", callback_data="md:keep")],
+                [InlineKeyboardButton("📥 Download a copy first", callback_data="md:get")],
+                [InlineKeyboardButton("🗑 Yes, delete everything", callback_data="md:erase")],
+            ]))
+    elif act == "erase":
+        erase_user(user_id, context)
+        await query.edit_message_text("🗑 Done. Your data is deleted and check-ins are off.\n\n"
+                                      "Send /start if you ever want a fresh planner.")
+    else:
+        await query.edit_message_text("👍 Nothing was deleted.")
 
 
 # ─── FAQ ──────────────────────────────────────────────────────────────────────
@@ -2676,6 +2765,8 @@ def main():
     app.add_handler(CommandHandler("review",    cmd_review))
     app.add_handler(CommandHandler("coach",     cmd_coach))
     app.add_handler(CommandHandler("journal",   cmd_journal))
+    app.add_handler(CommandHandler("mydata",    cmd_mydata))
+    app.add_handler(CallbackQueryHandler(mydata_callback, pattern=r"^md:"))
     app.add_handler(CallbackQueryHandler(handle_callback))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_voice))
@@ -2704,6 +2795,7 @@ def main():
             ("fixed",    "Fixed blocks: work hours, routines"),
             ("briefs",   "Morning/afternoon/evening briefs"),
             ("setup",    "View all your settings"),
+            ("mydata",   "See, download or delete your data"),
             ("set",      "Change day start/end, buffer"),
             ("priority", "Change task priority"),
             ("duration", "Change task duration"),
