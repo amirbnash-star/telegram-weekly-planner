@@ -32,6 +32,10 @@ NICKNAMES = {
     "pakistan": "Asia/Karachi", "lahore": "Asia/Karachi", "abu dhabi": "Asia/Dubai", "uae": "Asia/Dubai",
     "beijing": "Asia/Shanghai", "china": "Asia/Shanghai", "nigeria": "Africa/Lagos", "abuja": "Africa/Lagos",
     "kenya": "Africa/Nairobi", "south africa": "Africa/Johannesburg", "cape town": "Africa/Johannesburg",
+    # countries: older zone lists name these directly, newer ones leave them out
+    "japan": "Asia/Tokyo", "turkey": "Europe/Istanbul", "egypt": "Africa/Cairo", "iran": "Asia/Tehran",
+    "israel": "Asia/Jerusalem", "poland": "Europe/Warsaw", "portugal": "Europe/Lisbon", "cuba": "America/Havana",
+    "iceland": "Atlantic/Reykjavik", "libya": "Africa/Tripoli",
     "canberra": "Australia/Sydney", "new zealand": "Pacific/Auckland", "wellington": "Pacific/Auckland",
 }
 

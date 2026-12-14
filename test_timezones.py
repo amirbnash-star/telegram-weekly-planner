@@ -43,7 +43,7 @@ def env(tmp_path, monkeypatch):
     ("New York", "America/New_York"), ("new york, USA", "America/New_York"), ("  LAGOS ", "Africa/Lagos"),
     ("São Paulo", "America/Sao_Paulo"), ("Europe/Paris", "Europe/Paris"), ("europe/paris", "Europe/Paris"),
     ("Seattle", "America/Los_Angeles"), ("Mumbai", "Asia/Kolkata"), ("UK", "Europe/London"),
-    ("Japan", "Japan"), ("EST", "America/New_York"), ("GMT", "Europe/London"), ("Port-au-Prince", "America/Port-au-Prince"),
+    ("Japan", "Asia/Tokyo"), ("Turkey", "Europe/Istanbul"), ("Egypt", "Africa/Cairo"), ("EST", "America/New_York"), ("GMT", "Europe/London"), ("Port-au-Prince", "America/Port-au-Prince"),
 ])
 def test_find(said, zone):
     assert timezones.find(said) == zone
