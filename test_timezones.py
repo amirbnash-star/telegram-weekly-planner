@@ -231,3 +231,16 @@ def test_changing_zone_does_not_reset_the_claude_limit(env, monkeypatch):
     bot.save_config(AWAY, {"tz": "Pacific/Auckland"})
     bot.use_tz(AWAY)
     assert not bot.ai_allowed(AWAY)
+
+
+def test_nudges_use_each_persons_clock(env, monkeypatch):
+    cfg = bot.load_config(AWAY)
+    cfg["tz"] = "Asia/Tokyo"
+    bot.save_config(AWAY, cfg)
+    seen = {}
+
+    async def record(_bot, user_id):
+        seen[user_id] = bot.now_local().strftime("%H:%M")
+    monkeypatch.setattr(bot, "send_nudges", record)
+    asyncio.run(bot.nudge_tick(NS(bot=None)))
+    assert seen == {HOME: "12:00", AWAY: "21:00"}

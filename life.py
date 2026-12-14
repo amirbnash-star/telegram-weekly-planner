@@ -160,7 +160,7 @@ def _area_day_order(days, area_key, area, counts):
     return sorted(days, key=key)
 
 
-def build_plan(start_date, life, tasks, events, now=None, n_days=7):
+def build_plan(start_date, life, tasks, events, now=None, n_days=7, kept=()):
     """Return a plan dict for n_days starting at start_date.
 
     tasks:  task dicts (id, title, done, priority, duration_minutes, category, deadline,
@@ -169,6 +169,8 @@ def build_plan(start_date, life, tasks, events, now=None, n_days=7):
             is planned on that day; one with only a part goes in that part of a day.
     events: one-off events (date YYYY-MM-DD, start, end, title)
     now:    datetime; blocks on start_date are not placed before it.
+    kept:   area and task blocks on start_date the user already marked or started: they stay
+            where they are, count towards the area's hours, and aren't planned again that day.
     """
     days = [Day(start_date + timedelta(days=i), life) for i in range(n_days)]
     not_before = {}
@@ -188,10 +190,30 @@ def build_plan(start_date, life, tasks, events, now=None, n_days=7):
                 d.block(s, e)
                 d.items.append({"kind": "event", "area": "event", "title": ev["title"], "_start": s, "_end": e})
 
+    kept_count = defaultdict(int)
+    for i in kept:
+        s, e = to_min(i["start"]), to_min(i["end"])
+        days[0].block(s, e)
+        days[0].items.append({**i, "_start": s, "_end": e})
+        if i["kind"] == "area":
+            kept_count[i["area"]] += 1
+    not_today = {i["task_id"] for i in kept if i.get("task_id")}
+    now_hm = to_hhmm(not_before.get(start_date, 0))
+    live = [i for i in kept if not i.get("status") and i["end"] > now_hm]    # started, still going
+    running = {i["task_id"] for i in live if i.get("task_id")}
+    running_titles = {title for i in live for title in i.get("tasks", [])}
+    kept_slots = {(i["start"], i["title"]) for i in kept}
+
+    def takes_tasks(d, i):
+        """A side-project block that can still get tasks (kept blocks have theirs)."""
+        return (i["kind"] == "area" and i["area"] == "side"
+                and not (d is days[0] and (to_hhmm(i["_start"]), i["title"]) in kept_slots))
+
     overflow = []
     by_date = {d.date.isoformat(): d for d in days}
     last = days[-1].date.isoformat()
-    pending = [t for t in tasks if not t.get("done")]
+    pending = [t for t in tasks if not t.get("done") and t["id"] not in running
+               and not (t["id"] in not_today and t.get("day") == start_date.isoformat())]
     # a chosen day before this plan's first day no longer applies; one after it is for a later plan
     later = {t["id"] for t in pending if (t.get("day") or "") > last}
     pending = [t for t in pending if t["id"] not in later]
@@ -213,6 +235,8 @@ def build_plan(start_date, life, tasks, events, now=None, n_days=7):
         """Place t in the first (day, range) with room. Returns True if placed."""
         mins = max(15, int(t.get("duration_minutes", 60)))
         for d, rng in choices:
+            if t["id"] in not_today and d is days[0]:
+                continue
             if rng is PERSONAL_PREFERRED:
                 rng = WHEN_RANGES["weekend"] if d.date.weekday() >= 5 else (17 * 60, 24 * 60)
             slot = d.find_slot(mins, rng, not_before.get(d.date, 0))
@@ -252,6 +276,8 @@ def build_plan(start_date, life, tasks, events, now=None, n_days=7):
         block = max(15, int(area["block"]))
         total = int(round(area["hours"] * 60))
         n_blocks = math.ceil(total / block) if total > 0 else 0
+        n_blocks = max(0, n_blocks - kept_count[key])
+        counts[(key, days[0].date)] = kept_count[key]
         rng = WHEN_RANGES.get(area["when"], WHEN_RANGES["any"])
         for _ in range(n_blocks):
             placed = False
@@ -279,13 +305,13 @@ def build_plan(start_date, life, tasks, events, now=None, n_days=7):
 
     # 3a. side-project tasks ride on side-project blocks (on their chosen day, if any)
     side_blocks = [i for d in days for i in sorted(d.items, key=lambda i: i["_start"])
-                   if i.get("area") == "side" and i["kind"] == "area"]
-    side_tasks = [t for t in pending if t.get("category") == "side"]
+                   if takes_tasks(d, i)]
+    side_tasks = [t for t in pending if t.get("category") == "side" and t["title"] not in running_titles]
     bi = 0
     for t in side_tasks:
         if chosen_day(t):
             same_day = [i for i in sorted(chosen_day(t).items, key=lambda i: i["_start"])
-                        if i.get("area") == "side" and i["kind"] == "area"]
+                        if takes_tasks(chosen_day(t), i)]
             if same_day:
                 same_day[0]["tasks"].append(t["title"])
             elif not slot_task(t, personal_choices(t), "side"):
@@ -343,7 +369,7 @@ def build_plan(start_date, life, tasks, events, now=None, n_days=7):
         for n, i in enumerate(items):
             item = {k: v for k, v in i.items() if not k.startswith("_")}
             item.update({"id": f"{di}.{n}", "start": to_hhmm(i["_start"]),
-                         "end": to_hhmm(i["_end"]), "status": None})
+                         "end": to_hhmm(i["_end"]), "status": i.get("status")})
             out.append(item)
         plan_days.append({"date": d.date.isoformat(), "items": out,
                           "work_list": work_lists.get(d.date, [])})

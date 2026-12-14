@@ -134,6 +134,26 @@ Three check-ins a day, each ending with a short note from Claude:
 
 Send /briefs on its own to see your current times."""),
 
+    ("nudges", "⏰ Nudges & buttons", """<b>⏰ Nudges &amp; quick buttons</b>
+
+<b>Nudges</b>: a short reminder 5 minutes before each block in today's plan.
+▶️ <b>Start</b> — shows one tiny first step
+💤 <b>Snooze</b> — reminds you again in 10 minutes
+❌ <b>Skip</b> — marks the block skipped (↩️ Undo if you slipped)
+
+/nudges — on, off and how early, with buttons
+<code>/nudges on</code> · <code>/nudges off</code> · <code>/nudges 10</code>
+Until you choose, nudges follow your briefs: on if /briefs is on.
+Blocks you already marked stay quiet. So do work-list tasks, as they have no set time.
+
+<b>Buttons under the message box</b>
+▶️ <b>What now</b> — same as /now
+📅 <b>Today</b> — same as /today
+➕ <b>Add</b> — then type or say the task (“cancel” to stop)
+🆘 <b>I'm stuck</b> — one thing and one 2-minute step. Tap 🔀 for something else.
+
+Buttons gone? Send /start."""),
+
     ("week", "🗓️ Planning the week", """<b>🗓️ Planning the week</b>
 
 /plan — plans the next 7 days from now
@@ -272,7 +292,7 @@ def find(word):
     word = word.lower()
     aliases = {"diary": "journal", "feelings": "journal", "talk": "voice", "say": "voice", "speak": "voice", "add": "tasks", "remove": "edit", "delete": "edit", "change": "edit",
                "today": "day", "now": "day", "plan": "week", "work": "fixed", "routine": "fixed",
-               "routines": "fixed", "claude": "review", "coach": "review", "set": "settings", "help": "trouble"}
+               "routines": "fixed", "claude": "review", "coach": "review", "set": "settings", "nudge": "nudges", "buttons": "nudges", "keyboard": "nudges", "stuck": "nudges", "help": "trouble"}
     if word in _BY_KEY:
         return word
     return aliases.get(word)

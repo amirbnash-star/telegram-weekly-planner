@@ -11,8 +11,10 @@ import contextvars
 import html
 import json
 import os
+import re
 import tempfile
 import logging
+import math
 from collections import defaultdict
 from datetime import date, datetime, timedelta, time as dtime
 from zoneinfo import ZoneInfo
@@ -20,10 +22,12 @@ import coach
 import faq
 import journal
 import life
+import nudges
 import timezones
 import understand
 import voice
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, ReplyKeyboardMarkup
+from telegram.error import BadRequest, NetworkError, TimedOut
 from telegram.ext import (
     Application, CommandHandler, MessageHandler,
     CallbackQueryHandler, TypeHandler, filters, ContextTypes,
@@ -284,6 +288,8 @@ HELP_TEXT = (
     "<b>Every day</b>\n"
     "/today — today's plan, tap to tick things off\n"
     "/now — what to do right now, and what's next\n"
+    "The buttons under the message box do the same: What now · Today · Add · I'm stuck\n"
+    "/nudges — a reminder just before each block: Start, Snooze or Skip\n"
     "/journal — say how it's going; I help you reset and spot patterns\n"
     "/briefs on — morning, afternoon and evening check-ins with coaching from Claude\n\n"
     "<b>Every week</b>\n"
@@ -316,7 +322,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
     else:
         context.user_data.pop("ob", None)
-        await update.message.reply_text(HELP_TEXT, parse_mode="HTML")
+        await update.message.reply_text(HELP_TEXT, parse_mode="HTML", reply_markup=main_keyboard())
+        mark_keyboard_given(user_id)
 
 
 async def cmd_setup(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -330,7 +337,8 @@ async def cmd_setup(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"🕖 Day: {lf['day_start']}–{lf['day_end']} · {lf['buffer']} min buffer between blocks\n"
         f"🔔 Briefs: {'on' if lf.get('briefs_on') else 'off'} "
         f"({b['morning']} / {b['afternoon']} / {b['evening']}) · "
-        f"review {life.DAY_ABBR[lf['review']['day']]} {lf['review']['time']}\n\n"
+        f"review {life.DAY_ABBR[lf['review']['day']]} {lf['review']['time']}\n"
+        f"⏰ Nudges: {nudge_state(lf)} · /nudges\n\n"
         + fmt_fixed(lf).split("\n\nAdd:")[0] + "\n\n"
         + fmt_areas(lf).split("\n\nChange:")[0] + "\n\n"
         "Change: /fixed · /areas · /briefs · /timezone · <code>/set day_start 07:00</code> · "
@@ -411,10 +419,13 @@ async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ob = context.user_data.get("ob", {})
     if journal.is_crisis(update.message.text):      # whatever else we were waiting for
+        context.user_data.pop("adding_until", None)
         await journal_entry(update.message, update.effective_user.id, update.message.text)
+    elif update.message.text in KB_ACTIONS:         # a keyboard press is never a task or an answer
+        await keyboard_press(update, context, update.message.text)
     elif ob.get("step") in OB_QUESTIONS:
         await handle_onboarding_input(update, context)
-    elif context.user_data.get("awaiting") == "reflection":
+    elif is_reflection(context.user_data, update.message.text):
         await finish_review(update.message, update.effective_user.id, context.user_data,
                             update.message.text.strip())
     else:
@@ -470,8 +481,9 @@ async def handle_onboarding_input(update: Update, context: ContextTypes.DEFAULT_
             f"🎉 <b>You're set!</b> Work: {life.fmt_days(cfg['work_day_nums'])} {start_hm}–{end_hm}\n\n"
             "I've added starter targets for partner time, family, exercise, a side project and "
             "down time — tweak them with /areas.",
-            parse_mode="HTML",
+            parse_mode="HTML", reply_markup=main_keyboard(),
         )
+        mark_keyboard_given(user_id)
         await update.message.reply_text(OB_QUESTIONS["tz"], parse_mode="Markdown", reply_markup=tz_keyboard())
         return
 
@@ -572,7 +584,7 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     finally:
         os.remove(path)
 
-    if context.user_data.get("awaiting") == "reflection" and not journal.is_crisis(text):
+    if is_reflection(context.user_data, text) and not journal.is_crisis(text):
         await status.edit_text(f"🎙️ “{text}”")
         await finish_review(msg, update.effective_user.id, context.user_data, text)
         return
@@ -975,6 +987,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await query.answer()
     data    = query.data
     user_id = query.from_user.id
+    context.user_data.pop("adding_until", None)     # they moved on from ➕ Add
 
     if data == "confirm":
         await query.edit_message_text(
@@ -995,6 +1008,12 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif data.startswith("jr:"):
         await journal_callback(query, user_id, data)
+
+    elif data.startswith("ng:"):
+        await nudge_callback(query, user_id, data)
+
+    elif data.startswith("st:"):
+        await stuck_callback(query, user_id, data)
 
     elif data.startswith("vd:"):
         await resolve_confirm(query.edit_message_text, user_id, context, data.split(":")[1])
@@ -1367,6 +1386,15 @@ def _unschedule(user_id, task_ids):
         save_days(user_id, store)
 
 
+def _forget_today(user_id, task_id):
+    """A new time was chosen for a task: its block today, even a skipped one, no longer counts."""
+    store = load_days(user_id)
+    day = store.get(now_local().date().isoformat())
+    if day and any(i.get("task_id") == task_id for i in day["items"]):
+        day["items"] = [i for i in day["items"] if i.get("task_id") != task_id]
+        save_days(user_id, store)
+
+
 def complete_tasks(user_id, task_ids):
     """Mark tasks done and take them out of today's remaining and future plan."""
     task_ids = set(task_ids)
@@ -1672,6 +1700,8 @@ async def run_actions(update, context, actions, text):
                     t = tasks[n - 1]
                     changed = apply_fields(t, a)
                     if changed:
+                        if {"day", "time", "part"} & set(a.get("when") or {}):
+                            _forget_today(user_id, t["id"])
                         lines.append(f"✏️ {n}. " + describe_task(t, changed))
                         replan = True
             save_tasks(user_id, tasks)
@@ -1742,6 +1772,8 @@ async def process_input(update, context, text):
         return
     ud = context.user_data
     today = now_local().date()
+    adding = is_adding(ud)
+    ud.pop("adding_until", None)
 
     # 0. the journal: never let a hard moment turn into a task
     if journal.is_crisis(text):
@@ -1758,6 +1790,12 @@ async def process_input(update, context, text):
         return
     if said := journal.strip_prefix(text):
         await journal_entry(msg, user_id, said)
+        return
+
+    # after ➕ Add this is a new task, whatever else is open; only a clear answer ("high") still counts as
+    # one. Not for the type question: "Review emails" and "Call home" look like answers to that.
+    if adding and not (answers_open_question(ud, text) and ud["ask"]["field"] != "category"):
+        await add_from_text(update, context, text)
         return
 
     # 1. a yes/no we're waiting for
@@ -1791,16 +1829,37 @@ async def process_input(update, context, text):
         return
 
     # 4. Claude for anything longer; simple rules otherwise
-    actions = None
-    if len(text.split()) >= 4 and ai_allowed(user_id, "parse"):
-        raw = await coach.parse_request(text, parse_context(user_id))
-        if raw is not None:
-            actions = understand.clean_ai_actions(raw, len(load_tasks(user_id)), today)
+    actions = await claude_actions(user_id, text)
     if actions is None and journal.sounds_like_feeling(text):
         await journal_entry(msg, user_id, text)
         return
     if actions is None:
         actions = understand.local_actions(text, today, voice.split_tasks)
+    await run_actions(update, context, actions, text)
+
+
+async def claude_actions(user_id, text):
+    """What Claude understood in a longer message, or None (too short, not allowed, not reachable)."""
+    if len(text.split()) < 4 or not ai_allowed(user_id, "parse"):
+        return None
+    raw = await coach.parse_request(text, parse_context(user_id))
+    if raw is None:
+        return None
+    return understand.clean_ai_actions(raw, len(load_tasks(user_id)), now_local().date())
+
+
+async def add_from_text(update, context, text):
+    """The message after ➕ Add: always becomes a task or event, unless it's a cancel or a hard moment."""
+    if re.fullmatch(r"(?:no|nope|cancel|stop|skip|nothing|never ?mind|forget it)[\s.!]*", text, re.I):
+        await update.message.reply_text("OK, nothing added.")
+        return
+    actions = await claude_actions(update.effective_user.id, text)
+    if actions is None and journal.sounds_like_feeling(text):
+        await journal_entry(update.message, update.effective_user.id, text)
+        return
+    if not any(a["type"] in ("add_task", "add_event", "journal") for a in actions or []):
+        actions = (understand.local_actions(text, now_local().date(), voice.split_tasks)
+                   or [{"type": "add_task", "title": text[:200]}])
     await run_actions(update, context, actions, text)
 
 
@@ -1911,10 +1970,16 @@ def make_plan(user_id, start=None):
     """Plan 7 days from `start` (default: from now) and store them, keeping recorded progress."""
     now   = now_local()
     start = start or now.date()
-    plan  = life.build_plan(start, load_life(user_id), load_tasks(user_id),
-                            load_events(user_id), now=now)
     store = load_days(user_id)
     today = now.date().isoformat()
+    tasks = load_tasks(user_id)
+    todo  = {t["id"] for t in tasks if not t.get("done")}
+    kept  = [i for i in store.get(today, {}).get("items", [])
+             if i["kind"] in ("area", "task")
+             and (i.get("status") or (i.get("started") and (i["kind"] == "area" or i.get("task_id") in todo)))
+             ] if start == now.date() else []
+    plan  = life.build_plan(start, load_life(user_id), tasks,
+                            load_events(user_id), now=now, kept=kept)
     for day in plan["days"]:
         old = store.get(day["date"])
         if old and day["date"] == today:
@@ -1925,6 +1990,8 @@ def make_plan(user_id, start=None):
                 prev = by_slot.get((i["title"], i["start"]))
                 if prev:
                     i["status"] = prev.get("status")
+                    if prev.get("started"):
+                        i["started"] = prev["started"]
             seen = {(i["title"], i["start"]) for i in day["items"]}
             day["items"] += [i for i in old["items"]
                              if i["end"] <= now_hm and (i["title"], i["start"]) not in seen]
@@ -2064,8 +2131,9 @@ async def cmd_now(update: Update, context: ContextTypes.DEFAULT_TYPE):
     day = get_day(user_id, now.date())
     lf  = load_life(user_id)
     hm  = now.strftime("%H:%M")
-    cur = next((i for i in day["items"] if i["start"] <= hm < i["end"]), None)
-    nxt = next((i for i in day["items"] if i["start"] > hm), None)
+    todo_items = [i for i in day["items"] if i.get("status") not in ("done", "skipped")]
+    cur = next((i for i in todo_items if i["start"] <= hm < i["end"]), None)
+    nxt = next((i for i in todo_items if i["start"] > hm), None)
     lines = []
     if cur:
         lines.append(f"▶️ <b>Now:</b> {item_emoji(cur, lf)} {esc(cur['title'])} (until {cur['end']})")
@@ -2224,7 +2292,8 @@ async def cmd_briefs(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         f"🔔 <b>Daily briefs: {state}</b>\n"
         f"☀️ Morning {b['morning']} · 🌤 Afternoon {b['afternoon']} · 🌙 Evening {b['evening']}\n"
-        f"🧭 Weekly review: {life.DAY_ABBR[lf['review']['day']]} {lf['review']['time']}\n\n"
+        f"🧭 Weekly review: {life.DAY_ABBR[lf['review']['day']]} {lf['review']['time']}\n"
+        f"⏰ Block nudges: {nudge_state(lf)} · /nudges\n\n"
         "<code>/briefs on</code> · <code>/briefs off</code> · <code>/briefs morning 07:15</code>\n"
         "<code>/briefs review sun 18:00</code>",
         parse_mode="HTML",
@@ -2304,6 +2373,350 @@ def schedule_user_jobs(job_queue, user_id):
     h, m = map(int, lf["review"]["time"].split(":"))
     job_queue.run_daily(review_job, time=dtime(h, m, tzinfo=tz), days=(ptb_day(lf["review"]["day"]),),
                         data=user_id, name=f"u{user_id}:review")
+
+
+# ── block nudges ─────────────────────────────────────────────────────────────
+# One job for everyone looks at the saved plans; see nudges.py for why.
+
+NUDGE_EVERY = 30   # seconds
+
+
+def load_ledger(user_id):
+    path = _path(user_id, "nudges")
+    return nudges.clean_ledger(json.load(open(path)) if os.path.exists(path) else {}, now_local().date())
+
+
+def save_ledger(user_id, ledger):
+    _atomic_write(_path(user_id, "nudges"), ledger, indent=1)
+
+
+def nudge_state(lf):
+    return f"on, {nudges.lead(lf)} min before" if nudges.enabled(lf) else "off"
+
+
+def nudge_keyboard(k, snooze=True):
+    row = [InlineKeyboardButton("❌ Skip", callback_data=f"ng:skip:{k}")]
+    if snooze:
+        row.insert(0, InlineKeyboardButton(f"💤 Snooze {nudges.SNOOZE_MINUTES} min", callback_data=f"ng:snooze:{k}"))
+    return InlineKeyboardMarkup([[InlineKeyboardButton("▶️ Start", callback_data=f"ng:start:{k}")], row])
+
+
+def fmt_nudge(item, iso, lf, now, tasks):
+    mins = math.ceil((nudges.at(iso, item["start"]) - now).total_seconds() / 60)
+    when = f"in {mins} min ({item['start']})" if mins > 0 else f"now (until {item['end']})"
+    text = f"⏰ {item_emoji(item, lf)} <b>{esc(item['title'])}</b> {when}"
+    if todo := nudges.open_titles(item, tasks):
+        text += f"\n→ {esc(todo[0])}"
+    return text
+
+
+async def nudge_tick(context: ContextTypes.DEFAULT_TYPE):
+    for user_id in get_all_users():
+        try:
+            use_tz(user_id)
+            await send_nudges(context.bot, user_id)
+        except Exception:
+            logger.exception("Nudges failed for %s", user_id)
+
+
+async def send_nudges(bot, user_id):
+    lf = load_life(user_id)
+    if not nudges.enabled(lf):
+        return
+    now = now_local()
+    get_day(user_id, now.date())        # makes today's plan if there is none yet
+    tasks, events = load_tasks(user_id), load_events(user_id)
+    before = load_ledger(user_id)
+    ledger = {"sent": list(before["sent"]), "snooze": dict(before["snooze"])}
+    due = nudges.due(load_days(user_id), ledger, now, nudges.lead(lf),
+                     lambda iso, item: nudges.still_planned(iso, item, tasks, events, lf))
+    if ledger != before:
+        save_ledger(user_id, ledger)    # before sending: a crash must not cause a second nudge
+    for k, iso, item in due:
+        try:
+            await bot.send_message(chat_id=user_id, text=fmt_nudge(item, iso, lf, now, tasks), parse_mode="HTML",
+                                   reply_markup=nudge_keyboard(k))
+        except Exception as e:
+            logger.warning("Nudge not sent to %s: %s", user_id, type(e).__name__)
+            # try again only if it surely wasn't delivered (a timeout may have been)
+            if isinstance(e, NetworkError) and not isinstance(e, (TimedOut, BadRequest)):
+                ledger = load_ledger(user_id)
+                if nudges.at(iso, item["start"]) > now:
+                    ledger["sent"] = [x for x in ledger["sent"] if x != k]
+                else:                   # it was a snooze
+                    ledger["snooze"][k] = {"until": now.isoformat(), "title": item["title"], "kind": item["kind"]}
+                save_ledger(user_id, ledger)
+
+
+async def edit_quietly(query, text, kb=None):
+    """Edit the tapped message; a second tap that changes nothing is fine."""
+    try:
+        await query.edit_message_text(text, parse_mode="HTML", reply_markup=kb)
+    except BadRequest as e:
+        if "not modified" not in str(e).lower():
+            raise
+
+
+def start_block(user_id, k):
+    """Remember that a block was started: no more nudges, and a re-plan leaves it in place."""
+    store = load_days(user_id)
+    _, item = nudges.find(store, k)
+    if item and nudges.is_open(item):
+        item["started"] = now_local().strftime("%H:%M")
+        save_days(user_id, store)
+    _drop_snooze(user_id, k)
+
+
+def _drop_snooze(user_id, k):
+    ledger = load_ledger(user_id)
+    if ledger["snooze"].pop(k, None):
+        save_ledger(user_id, ledger)
+
+
+def first_step(user_id, item, day):
+    """(what exactly, tiny step) for a block, from its task or today's work list. No Claude."""
+    title = (nudges.open_titles(item, load_tasks(user_id)) or [item["title"]])[0]
+    if item["kind"] == "fixed" and item["area"] == "work":
+        done_ids = done_task_ids(user_id)
+        title = next((w["title"] for w in day.get("work_list", []) if w["task_id"] not in done_ids), title)
+    return title, nudges.tiny_step(title, item["area"])
+
+
+async def nudge_callback(query, user_id, data):
+    _, act, k = data.split(":", 2)
+    if act == "set":
+        lf = load_life(user_id)
+        if k in ("on", "off"):
+            lf["nudges_on"] = k == "on"
+        else:
+            lf["nudges_on"], lf["nudge_lead"] = True, nudges.parse_lead(k)
+        save_life(user_id, lf)
+        await edit_quietly(query, fmt_nudge_settings(lf), nudge_settings_keyboard(lf))
+        return
+    store = load_days(user_id)
+    iso, item = nudges.find(store, k)
+    if not item:
+        await edit_quietly(query, "That block moved or left your plan. /today shows the latest.")
+        return
+    name = f"<b>{esc(item['title'])}</b>"
+    if act == "undo" and item.get("status") in (None, "skipped"):
+        item["status"] = None
+        save_days(user_id, store)
+        await edit_quietly(query, f"↩️ {name} is back on.", nudge_keyboard(k))
+    elif item.get("status"):
+        await edit_quietly(query, f"{STATUS_MARK[item['status']]} {name} is already marked.")
+    elif act == "start":
+        start_block(user_id, k)
+        title, step = first_step(user_id, item, store[iso])
+        focus = f"\n→ {esc(title)}" if title != item["title"] else ""
+        await edit_quietly(query, f"▶️ {name} — go!{focus}\n👣 {esc(step)}")
+    elif act == "skip":
+        item["status"] = "skipped"
+        save_days(user_id, store)
+        _drop_snooze(user_id, k)
+        await edit_quietly(query, f"❌ Skipped {name}. No guilt.", InlineKeyboardMarkup(
+            [[InlineKeyboardButton("↩️ Undo", callback_data=f"ng:undo:{k}")]]))
+    elif act == "snooze":
+        ledger = load_ledger(user_id)
+        until = nudges.snooze(ledger, k, item, now_local())
+        if until:
+            save_ledger(user_id, ledger)
+            await edit_quietly(query, f"💤 {name} — back at {until.strftime('%H:%M')}.")
+        else:
+            await edit_quietly(query, f"{name} ends at {item['end']}, too soon to snooze. Start or skip?",
+                               nudge_keyboard(k, snooze=False))
+
+
+def fmt_nudge_settings(lf):
+    return (f"⏰ <b>Block nudges: {nudge_state(lf)}</b>\n"
+            "A reminder before each block in today's plan.\n"
+            "Tap below, or <code>/nudges 7</code> for another time (1–60 min).")
+
+
+def nudge_settings_keyboard(lf):
+    toggle = ("🔕 Turn off", "off") if nudges.enabled(lf) else ("🔔 Turn on", "on")
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(toggle[0], callback_data=f"ng:set:{toggle[1]}")],
+        [InlineKeyboardButton(f"{n} min", callback_data=f"ng:set:{n}") for n in (2, 5, 10, 15)],
+    ])
+
+
+async def cmd_nudges(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    register_user(user_id)
+    lf, arg = load_life(user_id), " ".join(context.args or []).lower()
+    if arg in ("on", "off"):
+        lf["nudges_on"] = arg == "on"
+    elif arg:
+        try:
+            lf["nudge_lead"] = nudges.parse_lead(arg)
+        except ValueError:
+            await update.message.reply_text("⚠️ Try /nudges on, /nudges off or /nudges 10 (1–60 minutes).")
+            return
+    if arg:
+        save_life(user_id, lf)
+    await update.message.reply_text(fmt_nudge_settings(lf), parse_mode="HTML",
+                                    reply_markup=nudge_settings_keyboard(lf))
+
+
+# ── reply keyboard ───────────────────────────────────────────────────────────
+
+KB_NOW, KB_TODAY, KB_ADD, KB_STUCK = "▶️ What now", "📅 Today", "➕ Add", "🆘 I'm stuck"
+ADD_MINUTES = 10    # how long ➕ Add waits for the task
+
+
+def main_keyboard():
+    return ReplyKeyboardMarkup([[KeyboardButton(KB_NOW), KeyboardButton(KB_TODAY)],
+                                [KeyboardButton(KB_ADD), KeyboardButton(KB_STUCK)]],
+                               resize_keyboard=True, is_persistent=True)
+
+
+def _keyboards_path():
+    return os.path.join(os.path.dirname(_users_path()), "keyboards.json")
+
+
+def has_keyboard(user_id):
+    path = _keyboards_path()
+    return os.path.exists(path) and user_id in json.load(open(path))
+
+
+def mark_keyboard_given(user_id):
+    path = _keyboards_path()
+    users = json.load(open(path)) if os.path.exists(path) else []
+    if user_id not in users:
+        _atomic_write(path, users + [user_id])
+
+
+async def offer_keyboard(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Runs after every update: gives people who joined before the keyboard existed theirs, once."""
+    if not (update.message or update.callback_query) or not update.effective_user:
+        return
+    if not update.effective_chat or update.effective_chat.type != "private":
+        return
+    user_id = update.effective_user.id
+    if has_keyboard(user_id) or (context.user_data.get("ob") and is_new_user(user_id)):
+        return
+    try:
+        await context.bot.send_message(chat_id=user_id, text="⌨️ New quick buttons below. Can't start? Tap I'm stuck.",
+                                       reply_markup=main_keyboard())
+    except Exception as e:
+        logger.warning("Keyboard not sent to %s: %s", user_id, type(e).__name__)
+        return
+    mark_keyboard_given(user_id)
+
+
+def is_adding(ud):
+    return bool(ud.get("adding_until")) and now_local() <= ud["adding_until"]
+
+
+def is_reflection(ud, text):
+    """True if this message is the weekly-review reflection we asked for."""
+    if ud.get("awaiting") != "reflection" or is_adding(ud):
+        return False
+    return not answers_open_question(ud, text)
+
+
+def answers_open_question(ud, text):
+    """True if text is nothing but an answer to the follow-up question that's open."""
+    field = (ud.get("ask") or {}).get("field")
+    return bool(field and text and understand.looks_like_answer(text)
+                and field in understand.parse_answer(text, field, now_local().date()))
+
+
+async def end_add(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """A /command after ➕ Add: the next message isn't the task any more."""
+    if context.user_data:
+        context.user_data.pop("adding_until", None)
+
+
+async def press_add(update, context):
+    context.user_data.pop("journal_until", None)
+    context.user_data["adding_until"] = now_local() + timedelta(minutes=ADD_MINUTES)
+    await update.message.reply_text("➕ What's the task? Type it or hold 🎙️.")
+
+
+async def keyboard_press(update, context, label):
+    context.user_data.pop("adding_until", None)
+    await KB_ACTIONS[label](update, context)
+
+
+# ── I'm stuck: one thing, one tiny step ──────────────────────────────────────
+
+def stuck_options(user_id):
+    """What could be done now, best first: the current block, the next ones, then open tasks."""
+    now = now_local()
+    iso, hm = now.date().isoformat(), now.strftime("%H:%M")
+    day = get_day(user_id, now.date()) or {"items": []}
+    lf, tasks, events = load_life(user_id), load_tasks(user_id), load_events(user_id)
+    open_tasks = {t["id"]: t for t in tasks if not t.get("done")}
+    out = []
+
+    def add(ref, title, area, where):
+        if title not in {o["title"] for o in out}:
+            out.append({"ref": ref, "title": title, "where": where, "step": nudges.tiny_step(title, area)})
+
+    for i in day["items"]:
+        if i["end"] <= hm or i.get("status") or not nudges.still_planned(iso, i, tasks, events, lf):
+            continue
+        when = f"until {i['end']}" if i["start"] <= hm else f"at {i['start']}"
+        work = [w for w in day.get("work_list", []) if w["task_id"] in open_tasks]
+        if i["kind"] == "fixed" and i["area"] == "work" and work:
+            for w in work:
+                add(f"t:{w['task_id']}", w["title"], "work", f"{i['title']} {when}")
+            continue
+        title = (nudges.open_titles(i, tasks) or [i["title"]])[0]
+        add(f"b:{nudges.key(iso, i)}", title, i["area"], when if title == i["title"] else f"{i['title']} {when}")
+    marked = {i.get("task_id") for i in day["items"] if i.get("status") in ("done", "skipped")}
+    for t in sorted(open_tasks.values(), key=life._task_sort_key):
+        if t["id"] not in marked and (t.get("day") or "") <= iso and not any(d in open_tasks for d in t.get("depends_on", [])):
+            add(f"t:{t['id']}", t["title"], t.get("category"), "from your list")
+    return out
+
+
+def fmt_stuck(option):
+    return f"🆘 Just this: <b>{esc(option['title'])}</b>\n<i>{esc(option['where'])}</i>\n\n👣 {esc(option['step'])} <i>2 min.</i>"
+
+
+def stuck_keyboard(ref):
+    return InlineKeyboardMarkup([[InlineKeyboardButton("▶️ Start", callback_data=f"st:go:{ref}"),
+                                  InlineKeyboardButton("🔀 Something else", callback_data=f"st:alt:{ref}")]])
+
+
+async def cmd_stuck(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    register_user(user_id)
+    options = stuck_options(user_id)
+    if not options:
+        await update.message.reply_text(f"🆘 Nothing left today. You're free.\n\n👣 {nudges.REST_STEP}")
+        return
+    await update.message.reply_text(fmt_stuck(options[0]), parse_mode="HTML",
+                                    reply_markup=stuck_keyboard(options[0]["ref"]))
+
+
+async def stuck_callback(query, user_id, data):
+    _, act, ref = data.split(":", 2)
+    options = stuck_options(user_id)
+    n = next((n for n, o in enumerate(options) if o["ref"] == ref), None)
+    if act == "go" and n is not None:
+        if ref.startswith("b:"):    # two minutes on something hours away must not cost its reminder
+            _, item = nudges.find(load_days(user_id), ref[2:])
+            soon = now_local() + timedelta(minutes=nudges.lead(load_life(user_id)))
+            if nudges.at(ref[2:12], item["start"]) <= soon:
+                start_block(user_id, ref[2:])
+        o = options[n]
+        await edit_quietly(query, f"▶️ <b>{esc(o['title'])}</b> — go!\n👣 {esc(o['step'])}\n"
+                                  "After 2 minutes you can stop. Or keep going.")
+    elif not options:
+        await edit_quietly(query, f"Nothing left today. You're free.\n👣 {nudges.REST_STEP}")
+    elif n is not None and len(options) == 1:
+        await edit_quietly(query, fmt_stuck(options[0]) + "\n\nThat's the only thing left today.", InlineKeyboardMarkup(
+            [stuck_keyboard(ref).inline_keyboard[0][:1]]))
+    else:       # the next one; or the best one if the plan changed under an old button
+        o = options[0 if n is None else (n + 1) % len(options)]
+        await edit_quietly(query, fmt_stuck(o), stuck_keyboard(o["ref"]))
+
+
+KB_ACTIONS = {KB_NOW: cmd_now, KB_TODAY: cmd_today, KB_ADD: press_add, KB_STUCK: cmd_stuck}
 
 
 # ── weekly review ────────────────────────────────────────────────────────────
@@ -2759,12 +3172,15 @@ def main():
     app.add_handler(CommandHandler("area",      cmd_area))
     app.add_handler(CommandHandler("fixed",     cmd_fixed))
     app.add_handler(CommandHandler("briefs",    cmd_briefs))
+    app.add_handler(CommandHandler("nudges",    cmd_nudges))
     app.add_handler(CommandHandler("review",    cmd_review))
     app.add_handler(CommandHandler("coach",     cmd_coach))
     app.add_handler(CommandHandler("journal",   cmd_journal))
     app.add_handler(CallbackQueryHandler(handle_callback))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_voice))
+    app.add_handler(MessageHandler(filters.COMMAND, end_add), group=-1)
+    app.add_handler(TypeHandler(Update, offer_keyboard), group=1)
     app.add_error_handler(error_handler)
 
     app.job_queue.run_custom(
@@ -2772,6 +3188,8 @@ def main():
         job_kwargs={"trigger": "cron", "minute": 0, "misfire_grace_time": 600},
         name="weekly_plan",
     )
+    app.job_queue.run_repeating(nudge_tick, interval=NUDGE_EVERY, first=5, name="nudges",
+                                job_kwargs={"coalesce": True, "misfire_grace_time": NUDGE_EVERY})
 
     async def post_init(app):
         for uid in get_all_users():
@@ -2788,6 +3206,7 @@ def main():
             ("areas",    "Life areas and weekly targets"),
             ("fixed",    "Fixed blocks: work hours, routines"),
             ("briefs",   "Morning/afternoon/evening briefs"),
+            ("nudges",   "Reminder just before each block: on, off, minutes"),
             ("setup",    "View all your settings"),
             ("set",      "Change day start/end, buffer"),
             ("timezone", "Set where you are, so times are right"),
