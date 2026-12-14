@@ -610,7 +610,7 @@ def test_keyboard_waits_for_onboarding(env):
     env.ud["ob"]["step"] = "start_hour"
     env.press("9")
     env.press("17")
-    assert isinstance(env.sent[-1].kb, ReplyKeyboardMarkup)
+    assert isinstance(env.sent[-2].kb, ReplyKeyboardMarkup)      # the time zone question comes last
 
 
 # ── I'm stuck ────────────────────────────────────────────────────────────────

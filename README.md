@@ -63,8 +63,8 @@ task list, schedule, and config. Data is stored separately per user in the
 
 ## Onboarding
 
-New users pick their work days and work hours. The bot then adds starter life
-areas (partner time, family, exercise, side project, down time) and routines
+New users pick their work days, work hours and time zone (tap the button that shows
+your time, or type a city). The bot then adds starter life areas (partner time, family, exercise, side project, down time) and routines
 (morning routine, wind-down) that you can change any time.
 
 ---
@@ -152,7 +152,8 @@ asks how each block went and previews tomorrow.
 | `/coach <question>` | Ask Claude about your habits, routines or schedule; it sees your plan and recent progress |
 
 Automatic: the review prompt arrives on Sunday at 18:00 (if briefs are on), and
-next week's plan arrives on Sunday at 20:00.
+next week's plan arrives on Sunday at 20:00. All times are in your own time zone
+(zones that aren't on the full hour get the weekly plan at 20:30 or 20:45).
 
 ## How the week is planned
 
@@ -179,6 +180,7 @@ moves to another day.
 | `/areas`, `/area` | `/area exercise hours 4` · `/area side block 60` · `/area partner when evening` · `/area add reading 2 📚 Reading` |
 | `/briefs` | `/briefs morning 07:15` · `/briefs review sun 18:00` · `/briefs off` |
 | `/set` | `/set day_start 07:00` · `/set day_end 23:00` · `/set buffer 10` |
+| `/timezone` | `/timezone Lisbon` · `/timezone America/New_York` (nothing after it: shows the current one) |
 | `/setup` | Shows all of the above |
 
 ## Task commands
@@ -200,7 +202,7 @@ reached, briefs and reviews still go out, without the coaching part.
 | Env var | Default | Meaning |
 |---|---|---|
 | `BOT_TOKEN` | — | Telegram bot token (required) |
-| `PLANNER_TZ` | `Europe/London` | Timezone for briefs, nudges and weekly jobs |
+| `PLANNER_TZ` | `Europe/London` | Time zone for users who haven't picked their own with `/timezone` |
 | `AI_USERS` | — | Comma-separated Telegram user IDs allowed to use Claude (briefs' notes, review, /coach). Nobody else can run up your bill |
 | `AI_DAILY_LIMIT` | `25` | Max Claude coaching calls (briefs, review, /coach) per user per day |
 | `AI_PARSE_DAILY_LIMIT` | `80` | Max voice notes/messages per user per day understood by Claude; after that, simple rules |
@@ -261,6 +263,7 @@ Reliability, security, and multi-user correctness.
 |---|---|---|
 | 3.1 | Bot token via environment variable — remove from source code | ✅ |
 | 3.2 | Per-user Sunday notify time — respect each user's `sunday_notify_hour` config | ⬜ |
+| 3.3 | Per-user time zone — `/timezone`, asked during setup | ✅ |
 
 ### Phase 4 — Future Ideas
 Nice-to-have features for later consideration.
@@ -270,7 +273,6 @@ Nice-to-have features for later consideration.
 | 4.1 | Deploy to Oracle Cloud Free Tier — always-on 24/7 without needing the laptop |
 | 4.2 | Recurring tasks — tasks that auto-reappear each week |
 | 4.3 | Task notes — add a description/context field to a task |
-| 4.4 | Time zone support — per-user timezone for accurate scheduling |
 
 ---
 

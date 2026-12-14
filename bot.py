@@ -7,6 +7,7 @@ Telegram Weekly Planner Bot — Multi-user
 """
 
 import asyncio
+import contextvars
 import html
 import json
 import os
@@ -22,6 +23,7 @@ import faq
 import journal
 import life
 import nudges
+import timezones
 import understand
 import voice
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, ReplyKeyboardMarkup
@@ -166,7 +168,7 @@ def parse_event_date(s):
     """'mon'/'tue'/… → next occurrence; 'YYYY-MM-DD' → exact date."""
     s = s.lower()
     if s in DAY_MAP:
-        today      = datetime.now().date()
+        today      = now_local().date()
         target_dow = DAY_MAP[s]
         delta      = (target_dow - today.weekday()) % 7
         return today + timedelta(days=delta)
@@ -178,7 +180,7 @@ def urgency_score(task):
     dl = task.get("deadline")
     if not dl:
         return 10
-    today = datetime.now().date()
+    today = now_local().date()
     try:
         deadline = datetime.strptime(dl, "%Y-%m-%d").date()
     except ValueError:
@@ -264,7 +266,14 @@ OB_QUESTIONS = {
     "block_mins":  "📦 How long should each work block be?\n_Type in minutes, e.g. `150` for 2.5 h_",
     "break_mins":  "☕ How long should breaks be between blocks?\n_Type in minutes, e.g. `30`_",
     "sleep_hours": "😴 How many hours of sleep do you need?\n_Type a number, e.g. `4`_",
+    "tz":          "🌍 Last one: what time is it where you are?\n_Tap your time, or type your city_",
 }
+
+def tz_keyboard():
+    """Cities with their time now, so you can match it to your own clock."""
+    btns = [InlineKeyboardButton(f"{label} {datetime.now(ZoneInfo(zone)):%H:%M}", callback_data=f"tz:{zone}")
+            for label, zone in timezones.COMMON]
+    return InlineKeyboardMarkup([btns[i:i + 2] for i in range(0, len(btns), 2)])
 
 
 # ─── HANDLERS ─────────────────────────────────────────────────────────────────
@@ -312,6 +321,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reply_markup=ob_days_keyboard(set([0, 1, 2, 3, 4])),
         )
     else:
+        context.user_data.pop("ob", None)
         await update.message.reply_text(HELP_TEXT, parse_mode="HTML", reply_markup=main_keyboard())
         mark_keyboard_given(user_id)
 
@@ -323,6 +333,7 @@ async def cmd_setup(update: Update, context: ContextTypes.DEFAULT_TYPE):
     b = lf["briefs"]
     text = (
         "⚙️ <b>Your settings</b>\n\n"
+        f"🌍 Time zone: {user_tz(user_id)} (now {now_local():%H:%M})\n"
         f"🕖 Day: {lf['day_start']}–{lf['day_end']} · {lf['buffer']} min buffer between blocks\n"
         f"🔔 Briefs: {'on' if lf.get('briefs_on') else 'off'} "
         f"({b['morning']} / {b['afternoon']} / {b['evening']}) · "
@@ -330,7 +341,7 @@ async def cmd_setup(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"⏰ Nudges: {nudge_state(lf)} · /nudges\n\n"
         + fmt_fixed(lf).split("\n\nAdd:")[0] + "\n\n"
         + fmt_areas(lf).split("\n\nChange:")[0] + "\n\n"
-        "Change: /fixed · /areas · /briefs · <code>/set day_start 07:00</code> · "
+        "Change: /fixed · /areas · /briefs · /timezone · <code>/set day_start 07:00</code> · "
         "<code>/set day_end 23:00</code> · <code>/set buffer 10</code>"
     )
     await update.message.reply_text(text, parse_mode="HTML")
@@ -365,6 +376,39 @@ async def cmd_set(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"✅ {key} → {value}\n/plan to rebuild your week with it.")
 
 
+async def set_timezone(reply_fn, user_id, context, text):
+    """Save the zone for a city or zone name, move the briefs to it and confirm. Finishes setup if that's where we are."""
+    zone = timezones.find(text)
+    if not zone:
+        await reply_fn("🤔 I don't know that place. Try the nearest big city, or tap one:", reply_markup=tz_keyboard())
+        return
+    cfg = load_config(user_id)
+    cfg["tz"] = zone
+    save_config(user_id, cfg)
+    use_tz(user_id)
+    context.user_data.pop("journal_until", None)     # a deadline on the old clock
+    schedule_user_jobs(context.application.job_queue, user_id)
+    in_setup = context.user_data.get("ob", {}).get("step") == "tz"
+    await reply_fn(f"✅ {timezones.place(zone)}: it's {now_local():%A %H:%M} for you."
+                   + ("" if in_setup else "\n/plan to rebuild your week. /timezone to change it."))
+    if in_setup:
+        context.user_data.pop("ob")
+        await context.bot.send_message(chat_id=user_id, text=HELP_TEXT, parse_mode="HTML")
+
+
+async def cmd_timezone(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    register_user(user_id)
+    if context.args:
+        await set_timezone(update.message.reply_text, user_id, context, " ".join(context.args))
+        return
+    await update.message.reply_text(
+        f"🌍 You're on <b>{timezones.place(str(user_tz(user_id)))}</b> time: {now_local():%A %H:%M}.\n"
+        "Wrong? Tap your time, or send your city: <code>/timezone Lisbon</code>",
+        parse_mode="HTML", reply_markup=tz_keyboard(),
+    )
+
+
 async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
         await update.message.reply_text("Usage: /add Review client proposal")
@@ -394,6 +438,10 @@ async def handle_onboarding_input(update: Update, context: ContextTypes.DEFAULT_
     step    = ob["step"]
     text    = update.message.text.strip()
 
+    if step == "tz":
+        await set_timezone(update.message.reply_text, user_id, context, text)
+        return
+
     try:
         val = int(text)
     except ValueError:
@@ -417,7 +465,7 @@ async def handle_onboarding_input(update: Update, context: ContextTypes.DEFAULT_
         if active == 0:
             await update.message.reply_text("End time can't be the same as start time.")
             return
-        ob.pop("step")
+        ob["step"] = "tz"       # everything else is saved now, so leaving here is fine
         cfg = {**DEFAULT_CONFIG, "work_day_nums": ob.get("work_day_nums", [0, 1, 2, 3, 4])}
         save_config(user_id, cfg)
         lf = load_life(user_id)
@@ -432,10 +480,11 @@ async def handle_onboarding_input(update: Update, context: ContextTypes.DEFAULT_
         await update.message.reply_text(
             f"🎉 <b>You're set!</b> Work: {life.fmt_days(cfg['work_day_nums'])} {start_hm}–{end_hm}\n\n"
             "I've added starter targets for partner time, family, exercise, a side project and "
-            "down time — tweak them with /areas.\n\n" + HELP_TEXT,
+            "down time — tweak them with /areas.",
             parse_mode="HTML", reply_markup=main_keyboard(),
         )
         mark_keyboard_given(user_id)
+        await update.message.reply_text(OB_QUESTIONS["tz"], parse_mode="Markdown", reply_markup=tz_keyboard())
         return
 
     elif step == "block_mins":
@@ -570,7 +619,7 @@ async def cmd_list(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not tasks:
         await update.message.reply_text("No tasks yet — just send me a message to add one!")
         return
-    today      = datetime.now().date()
+    today      = now_local().date()
     pending_ids = {t["id"] for t in tasks if not t.get("done")}
     id_to_title = {t["id"]: t["title"] for t in tasks}
     lines = ["📋 *To do:*\n"]
@@ -872,7 +921,7 @@ async def cmd_event(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_events(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id  = update.effective_user.id
     register_user(user_id)
-    today    = datetime.now().date()
+    today    = now_local().date()
     upcoming = sorted(
         [e for e in load_events(user_id)
          if datetime.strptime(e["date"], "%Y-%m-%d").date() >= today],
@@ -894,7 +943,7 @@ async def cmd_delevent(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
         await update.message.reply_text("Usage: `/delevent 2`", parse_mode="Markdown")
         return
-    today = datetime.now().date()
+    today = now_local().date()
     try:
         n        = int(context.args[0])
         events   = load_events(user_id)
@@ -953,6 +1002,9 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif data == "noop":
         pass
+
+    elif data.startswith("tz:"):
+        await set_timezone(query.edit_message_text, user_id, context, data[3:])
 
     elif data.startswith("jr:"):
         await journal_callback(query, user_id, data)
@@ -1304,7 +1356,7 @@ def _create_task(user_id, title, fields=None):
     task = {
         "id": task_id, "title": title, "done": False,
         "priority": "medium", "duration_minutes": 60,
-        "category": "personal", "created": datetime.now().isoformat(),
+        "category": "personal", "created": now_local().isoformat(),
         "deadline": None, "depends_on": [], "day": None, "time": None, "part": None,
     }
     known = apply_fields(task, fields or {})
@@ -1703,7 +1755,7 @@ def parse_context(user_id):
     today = now.date()
     tasks = load_tasks(user_id)[:150]
     return {
-        "now": now.strftime("%A %Y-%m-%d %H:%M ") + str(TZ),
+        "now": now.strftime("%A %Y-%m-%d %H:%M ") + str(_user_tz.get() or TZ),
         "dates": ", ".join((today + timedelta(days=i)).strftime("%a %Y-%m-%d") for i in range(14)),
         "tasks": "\n".join(f"{n}. {t['title']}" + (" (done)" if t.get("done") else "")
                            for n, t in enumerate(tasks, 1)),
@@ -1823,6 +1875,7 @@ def ai_allowed(user_id, kind="coach"):
     """
     if user_id not in AI_USERS:
         return False
+    # the server's date on purpose: changing time zone must not reset the limit
     key = (user_id, datetime.now().date(), kind)
     limit = {"coach": AI_DAILY_LIMIT, "parse": AI_PARSE_DAILY_LIMIT, "journal": AI_JOURNAL_DAILY_LIMIT}[kind]
     if _ai_usage[key] >= limit:
@@ -1846,8 +1899,32 @@ FIXED_EMOJI = {"work": "💼", "routine": "🔁"}
 KEEP_DAYS   = 70
 
 
+# The time zone of the user being served. Set by use_tz() before each update and in each job;
+# a job that loops over users must call use_tz() for every one of them.
+_user_tz = contextvars.ContextVar("user_tz", default=None)
+
+
+def user_tz(user_id):
+    """The user's own zone, or the server's (PLANNER_TZ) if they haven't picked one."""
+    try:
+        return ZoneInfo(load_config(user_id)["tz"])
+    except (KeyError, TypeError, ValueError, OSError):     # ZoneInfoNotFoundError is a KeyError
+        return TZ
+
+
+def use_tz(user_id):
+    _user_tz.set(user_tz(user_id))
+
+
+async def use_sender_tz(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Runs before every other handler."""
+    if update.effective_user:
+        use_tz(update.effective_user.id)
+
+
 def now_local():
-    return datetime.now(TZ).replace(tzinfo=None)
+    """The current user's wall-clock time."""
+    return datetime.now(_user_tz.get() or TZ).replace(tzinfo=None)
 
 
 def ptb_day(weekday):
@@ -2254,6 +2331,7 @@ def brief_context(user_id, day, kind):
 
 async def send_brief(context: ContextTypes.DEFAULT_TYPE):
     user_id, kind = context.job.data
+    use_tz(user_id)
     try:
         now = now_local()
         lf  = load_life(user_id)
@@ -2287,12 +2365,13 @@ def schedule_user_jobs(job_queue, user_id):
     lf = load_life(user_id)
     if not lf.get("briefs_on"):
         return
+    tz = user_tz(user_id)
     for kind, hm in lf["briefs"].items():
         h, m = map(int, hm.split(":"))
-        job_queue.run_daily(send_brief, time=dtime(h, m, tzinfo=TZ), data=(user_id, kind),
+        job_queue.run_daily(send_brief, time=dtime(h, m, tzinfo=tz), data=(user_id, kind),
                             name=f"u{user_id}:brief:{kind}")
     h, m = map(int, lf["review"]["time"].split(":"))
-    job_queue.run_daily(review_job, time=dtime(h, m, tzinfo=TZ), days=(ptb_day(lf["review"]["day"]),),
+    job_queue.run_daily(review_job, time=dtime(h, m, tzinfo=tz), days=(ptb_day(lf["review"]["day"]),),
                         data=user_id, name=f"u{user_id}:review")
 
 
@@ -2334,6 +2413,7 @@ def fmt_nudge(item, iso, lf, now, tasks):
 async def nudge_tick(context: ContextTypes.DEFAULT_TYPE):
     for user_id in get_all_users():
         try:
+            use_tz(user_id)
             await send_nudges(context.bot, user_id)
         except Exception:
             logger.exception("Nudges failed for %s", user_id)
@@ -2700,6 +2780,7 @@ async def cmd_review(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def review_job(context: ContextTypes.DEFAULT_TYPE):
     user_id = context.job.data
+    use_tz(user_id)
     try:
         await start_review(context.bot, user_id, context.application.user_data[user_id])
     except Exception:
@@ -2995,9 +3076,13 @@ async def journal_callback(query, user_id, data):
 
 
 async def weekly_plan_job(context: ContextTypes.DEFAULT_TYPE):
-    """Sunday evening: plan next week for everyone and send it."""
+    """Runs every hour: where it is now Sunday evening, plan next week and send it."""
     for user_id in get_all_users():
         try:
+            use_tz(user_id)
+            now = now_local()
+            if (now.weekday(), now.hour) != (6, DEFAULT_CONFIG["sunday_notify_hour"]):
+                continue
             plan = make_plan(user_id, life.next_monday(now_local().date()))
             await context.bot.send_message(chat_id=user_id, text="🗓️ <b>Sunday check-in!</b> Here's next week:",
                                            parse_mode="HTML")
@@ -3057,9 +3142,11 @@ def migrate_legacy(owner_id):
 def main():
     app = Application.builder().token(BOT_TOKEN).build()
 
+    app.add_handler(TypeHandler(Update, use_sender_tz), group=-2)   # first, and alone: one handler runs per group
     app.add_handler(CommandHandler("start",    cmd_start))
     app.add_handler(CommandHandler("setup",    cmd_setup))
     app.add_handler(CommandHandler("set",      cmd_set))
+    app.add_handler(CommandHandler("timezone", cmd_timezone))
     app.add_handler(CommandHandler("add",      cmd_add))
     app.add_handler(CommandHandler("list",     cmd_list))
     app.add_handler(CommandHandler("category", cmd_category))
@@ -3096,10 +3183,9 @@ def main():
     app.add_handler(TypeHandler(Update, offer_keyboard), group=1)
     app.add_error_handler(error_handler)
 
-    app.job_queue.run_daily(
+    app.job_queue.run_custom(
         weekly_plan_job,
-        time=dtime(DEFAULT_CONFIG["sunday_notify_hour"], 0, tzinfo=TZ),
-        days=(ptb_day(6),),   # PTB counts days from Sunday=0
+        job_kwargs={"trigger": "cron", "minute": 0, "misfire_grace_time": 600},
         name="weekly_plan",
     )
     app.job_queue.run_repeating(nudge_tick, interval=NUDGE_EVERY, first=5, name="nudges",
@@ -3123,6 +3209,7 @@ def main():
             ("nudges",   "Reminder just before each block: on, off, minutes"),
             ("setup",    "View all your settings"),
             ("set",      "Change day start/end, buffer"),
+            ("timezone", "Set where you are, so times are right"),
             ("priority", "Change task priority"),
             ("duration", "Change task duration"),
             ("category", "Change task category"),
