@@ -16,7 +16,7 @@ import tempfile
 import logging
 import math
 from collections import defaultdict
-from datetime import date, datetime, timedelta, time as dtime
+from datetime import date, datetime, timedelta, timezone, time as dtime
 from zoneinfo import ZoneInfo
 import coach
 import faq
@@ -1006,6 +1006,15 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data.startswith("tz:"):
         await set_timezone(query.edit_message_text, user_id, context, data[3:])
 
+    elif data.startswith("want_ai:"):
+        first = record_coaching_interest(user_id, data.split(":", 1)[1])
+        markup = getattr(query.message, "reply_markup", None)    # None once the message is too old
+        old = markup.inline_keyboard if markup else []
+        rest = [row for row in old if not any((b.callback_data or "").startswith("want_ai:") for b in row)]
+        await query.edit_message_reply_markup(reply_markup=InlineKeyboardMarkup(rest) if rest else None)
+        if hasattr(query.message, "reply_text"):
+            await query.message.reply_text("Thanks, noted." if first else "Already noted, thanks.")
+
     elif data.startswith("jr:"):
         await journal_callback(query, user_id, data)
 
@@ -1885,8 +1894,36 @@ def ai_allowed(user_id, kind="coach"):
     return True
 
 
-AI_DENIED = ("Claude coaching isn't switched on for your account, or today's limit is used up. "
-             "Everything else works as normal.")
+AI_OFF = ("Claude coaching isn't switched on for your account yet. Everything else works as normal.\n\n"
+          "Would you use it? Tap below and the person running this bot will know.")
+AI_LIMIT = "You've used today's Claude coaching. It's back tomorrow; everything else works as normal."
+WANT_AI_FROM = {"coach": "/coach", "review": "weekly review"}
+
+
+def ai_denied(user_id, source):
+    """Why Claude said no, and for people without it a button to ask for it.
+
+    The taps are the only record of demand for paid coaching, so the owner can count them
+    before choosing a price (`data/coaching_interest_*.json`).
+    """
+    if user_id in AI_USERS:
+        return AI_LIMIT, []
+    return AI_OFF, [[InlineKeyboardButton("🙋 I'd use Claude coaching", callback_data=f"want_ai:{source}")]]
+
+
+def record_coaching_interest(user_id, source):
+    """Note that this person asked for Claude coaching. Returns True the first time."""
+    path = _path(user_id, "coaching_interest")
+    rec = json.load(open(path)) if os.path.exists(path) else {}
+    first = not rec
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    rec.setdefault("first", now)
+    rec["last"] = now
+    rec["taps"] = rec.get("taps", 0) + 1
+    rec["from"] = sorted(set(rec.get("from", [])) | {WANT_AI_FROM.get(source, "other")})
+    _atomic_write(path, rec, indent=1)
+    logger.info("Coaching interest from %s via %s (%s)", user_id, source, "new" if first else "again")
+    return first
 
 
 # ─── LIFE PLANNER ─────────────────────────────────────────────────────────────
@@ -2823,10 +2860,10 @@ async def finish_review(message, user_id, user_data, reflection):
     save_reviews(user_id, reviews)
 
     if not result:
-        await status.edit_text("Saved your review. " + (AI_DENIED if not allowed else
-                               "I couldn't reach Claude for suggestions right now — try /review again later."),
-                               reply_markup=InlineKeyboardMarkup(
-                                   [[InlineKeyboardButton("📅 Plan next week", callback_data="plan_next")]]))
+        text, rows = (ai_denied(user_id, "review") if not allowed else
+                      ("I couldn't reach Claude for suggestions right now — try /review again later.", []))
+        await status.edit_text("Saved your review. " + text, reply_markup=InlineKeyboardMarkup(
+                                   rows + [[InlineKeyboardButton("📅 Plan next week", callback_data="plan_next")]]))
         return
     lines = [f"🧭 <b>Your week</b>\n{esc(result['summary'])}"]
     if result.get("wins"):
@@ -2890,7 +2927,8 @@ async def cmd_coach(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def coach_answer(message, user_id, question):
     if not ai_allowed(user_id):
-        await message.reply_text(AI_DENIED)
+        text, rows = ai_denied(user_id, "coach")
+        await message.reply_text(text, reply_markup=InlineKeyboardMarkup(rows) if rows else None)
         return
     status = await message.reply_text("🧠 …")
     now = now_local()

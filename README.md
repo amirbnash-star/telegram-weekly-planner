@@ -197,6 +197,16 @@ refusal fallback turned on. Credentials: run `ant auth login`, or set
 `ANTHROPIC_API_KEY` in the service's environment file. If Claude can't be
 reached, briefs and reviews still go out, without the coaching part.
 
+People who aren't in `AI_USERS` see a **🙋 I'd use Claude coaching** button when they try
+`/coach` or finish a weekly review. Each tap is saved in `data/coaching_interest_<id>.json`.
+To see how many people asked:
+
+```bash
+ls data/coaching_interest_*.json 2>/dev/null | wc -l
+```
+
+People in `AI_USERS` who hit the daily limit are told it's back tomorrow, with no button.
+
 ## Configuration
 
 | Env var | Default | Meaning |
@@ -225,6 +235,7 @@ data/
   journal_weeks_<id>.json ← weekly patterns and recommendations
   events_<id>.json       ← one-off events
   schedule_<id>.json     ← last plan's metadata (start, what didn't fit)
+  coaching_interest_<id>.json ← this person tapped "I'd use Claude coaching" (when, how often, from where)
 ```
 
 ## Tests
