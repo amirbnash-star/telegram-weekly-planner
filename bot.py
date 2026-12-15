@@ -308,14 +308,24 @@ HELP_TEXT = (
     "❓ <b>/faq</b> — step-by-step help for adding, changing and removing anything."
 )
 
+# Sent when setup ends: one thing to do now, not the whole command list (that's /start).
+FIRST_STEP_TEXT = (
+    "🎙️ <b>Now let's fill your week.</b>\n\n"
+    "Hold the mic and say 2 or 3 things on your mind, or type them. For example: "
+    "\"call the bank tomorrow at 10, it's urgent, and book a haircut Saturday\".\n\n"
+    "I'll ask only what's missing, then plan your week around work and the rest of your life.\n\n"
+    "Can't start something? Tap 🆘 I'm stuck. /start shows everything I can do."
+)
+
+
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     register_user(user_id)
     if is_new_user(user_id):
         context.user_data["ob"] = {"work_day_nums": [0, 1, 2, 3, 4]}
         await update.message.reply_text(
-            "👋 Welcome to *Weekly Planner Bot*!\n\n"
-            "Let's set up your personal work template in a few taps.\n\n"
+            "👋 Hi! I help you plan your week and actually start things. Talk or type, whichever is easier.\n\n"
+            "First, 4 quick questions so the plan fits your life.\n\n"
             "*Which days do you work?*\n_(tap to toggle on/off, then confirm)_",
             parse_mode="Markdown",
             reply_markup=ob_days_keyboard(set([0, 1, 2, 3, 4])),
@@ -393,7 +403,7 @@ async def set_timezone(reply_fn, user_id, context, text):
                    + ("" if in_setup else "\n/plan to rebuild your week. /timezone to change it."))
     if in_setup:
         context.user_data.pop("ob")
-        await context.bot.send_message(chat_id=user_id, text=HELP_TEXT, parse_mode="HTML")
+        await context.bot.send_message(chat_id=user_id, text=FIRST_STEP_TEXT, parse_mode="HTML")
 
 
 async def cmd_timezone(update: Update, context: ContextTypes.DEFAULT_TYPE):

@@ -65,7 +65,8 @@ task list, schedule, and config. Data is stored separately per user in the
 
 New users pick their work days, work hours and time zone (tap the button that shows
 your time, or type a city). The bot then adds starter life areas (partner time, family, exercise, side project, down time) and routines
-(morning routine, wind-down) that you can change any time.
+(morning routine, wind-down) that you can change any time. Setup ends by asking for your first
+two or three tasks (say or type them), so the first plan comes straight away. `/start` shows every command.
 
 ---
 
