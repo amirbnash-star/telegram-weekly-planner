@@ -179,9 +179,23 @@ def test_setup_asks_for_the_zone_and_then_uses_it(chat):
     said = chat("/start", ["ob_day_done"], "9", "17")
     assert "what time is it" in said[-1].lower()
     said = chat(["tz:America/New_York"])
-    assert "New York" in said[0] and "07:00" in said[0] and "Just talk" in said[-1]
+    assert "New York" in said[0] and "07:00" in said[0] and said[-1] == bot.FIRST_STEP_TEXT
     assert bot.load_config(AWAY)["tz"] == "America/New_York"
     assert any(f["area"] == "work" and f["start"] == "09:00" for f in bot.load_life(AWAY)["fixed"])
+
+
+def test_setup_ends_by_asking_for_the_first_tasks_not_a_command_list(chat):
+    said = chat("/start")
+    assert "plan your week" in said[0] and "4 quick questions" in said[0]
+    said = chat(["ob_day_done"], "9", "17", "Lagos")
+    assert said[-1] == bot.FIRST_STEP_TEXT and "/areas" not in said[-1] and "/start" in said[-1]
+    chat("buy milk")
+    assert [t["title"].lower() for t in bot.load_tasks(AWAY)] == ["buy milk"]
+
+
+def test_start_after_setup_still_shows_every_command(chat):
+    chat("/start", ["ob_day_done"], "9", "17", "Lagos")
+    assert chat("/start")[-1] == bot.HELP_TEXT
 
 
 def test_setup_accepts_a_typed_city_and_asks_again_if_unknown(chat):
