@@ -173,6 +173,12 @@ Re-planning in the middle of a day keeps whatever you've already marked or
 started. Those blocks count towards the area's weekly hours, and a skipped task
 moves to another day.
 
+## Your data
+
+`/mydata` shows what the bot has stored about you, sends you a copy as a JSON file, and can delete all of it
+(after a confirmation). Deleting also stops check-ins. It doesn't remove Telegram messages, text already sent to
+Claude, or backups made by whoever runs the bot.
+
 ## Settings
 
 | Command | Example |
