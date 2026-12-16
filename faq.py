@@ -268,7 +268,29 @@ This FAQ: /faq or /help any time."""),
 _BY_KEY = {k: (label, text) for k, label, text in TOPICS}
 
 INTRO = ("❓ <b>FAQ — how to use, add, change and remove things</b>\n\n"
-         "Pick a topic. Every page shows the exact commands to copy.")
+         "Pick a topic. Every page shows the exact commands to copy.\n"
+         "What is kept about you, and where it goes: /privacy")
+
+
+def privacy(claude_on):
+    """The /privacy notice. It differs only in whether this person's words can go to Claude."""
+    if claude_on:
+        claude = ("<b>Claude is on for your account.</b> To write replies, these go to Claude, an AI made by "
+                  "Anthropic: longer messages and voice notes (as text), journal entries, your /review answers, "
+                  "/coach questions, and for check-ins and reviews the parts of your plan and recent progress "
+                  "they need. Anthropic's policy: https://www.anthropic.com/legal/privacy")
+    else:
+        claude = ("<b>Claude is off for your account</b>, so nothing you send goes to Claude. "
+                  "Everything is understood on the computer that runs this bot.")
+    return ("🔒 <b>Your data</b>\n\n"
+            "<b>What is kept:</b> your tasks, plan, events, settings, check-in marks, reviews and journal entries. "
+            "They are saved as files on the computer that runs this bot, and whoever runs it can read them.\n\n"
+            "<b>Voice notes</b> are turned into text on that computer. The recording is deleted straight after.\n\n"
+            f"{claude}\n\n"
+            "Your messages also pass through Telegram, like any chat: https://telegram.org/privacy\n\n"
+            "<b>Remove things:</b> <code>/delete n</code> or <code>/clear</code> for tasks, "
+            "<code>/delevent n</code> for events, <code>/journal delete n</code> or 🗑 for journal entries. "
+            "To have everything removed, ask the person who runs this bot.")
 
 
 def menu_rows(button_cls):

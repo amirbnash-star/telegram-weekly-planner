@@ -98,7 +98,7 @@ The entry is saved, Claude replies to that moment, and any tiny next step can be
 wrote anything that week. `/journal log` lists entries and `/journal delete <n>` removes one.
 
 Entries are stored on your machine; their text is sent to Claude for replies and the weekly summary (`AI_USERS`
-only). Messages that mention suicide or self-harm get crisis contacts straight away, without waiting for Claude. The
+only). `/privacy` tells each person what is kept and whether their words go to Claude. Messages that mention suicide or self-harm get crisis contacts straight away, without waiting for Claude. The
 numbers are for the UK: change `CRISIS_TEXT` in `journal.py` if you are elsewhere. It is not a medical tool.
 
 ## Quick buttons

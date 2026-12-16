@@ -305,7 +305,8 @@ HELP_TEXT = (
     "/event <i>day HH:MM HH:MM title</i> · /events · /delevent <i>n</i> · /endweek\n\n"
     "Work tasks (deep, review, planning, calls, admin) go on a daily work list you pick from during "
     "work hours. 🏠 Personal tasks get their own slot; 🛠 side-project tasks ride on side-project time.\n\n"
-    "❓ <b>/faq</b> — step-by-step help for adding, changing and removing anything."
+    "❓ <b>/faq</b> — step-by-step help for adding, changing and removing anything.\n"
+    "🔒 <b>/privacy</b> — what is kept about you, and whether it goes to Claude."
 )
 
 # Sent when setup ends: one thing to do now, not the whole command list (that's /start).
@@ -3122,6 +3123,12 @@ async def cmd_faq(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(faq.INTRO, parse_mode="HTML", reply_markup=faq_menu())
 
 
+async def cmd_privacy(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    # Membership only: ai_allowed() would use up a Claude call just to read this.
+    await update.message.reply_text(faq.privacy(update.effective_user.id in AI_USERS),
+                                    parse_mode="HTML", disable_web_page_preview=True)
+
+
 # ─── ERROR HANDLER ────────────────────────────────────────────────────────────
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
@@ -3175,6 +3182,7 @@ def main():
     app.add_handler(CommandHandler("delevent",  cmd_delevent))
     app.add_handler(CommandHandler("faq",       cmd_faq))
     app.add_handler(CommandHandler("help",      cmd_faq))
+    app.add_handler(CommandHandler("privacy",   cmd_privacy))
     app.add_handler(CommandHandler("plan",      cmd_plan))
     app.add_handler(CommandHandler("today",     cmd_today))
     app.add_handler(CommandHandler("now",       cmd_now))
@@ -3218,6 +3226,7 @@ def main():
             ("briefs",   "Morning/afternoon/evening briefs"),
             ("nudges",   "Reminder just before each block: on, off, minutes"),
             ("setup",    "View all your settings"),
+            ("privacy",  "What is kept about you, and where it goes"),
             ("set",      "Change day start/end, buffer"),
             ("timezone", "Set where you are, so times are right"),
             ("priority", "Change task priority"),
