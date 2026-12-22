@@ -1,0 +1,26 @@
+# systemd user service for the planner bot. See README, step 5.
+# Paths assume the repo is cloned to ~/telegram-planner; change the three %h/telegram-planner
+# paths below if it lives somewhere else.
+# The token and other settings go in ~/.config/telegram-planner/env (one VAR=value per line),
+# never in this file.
+
+[Unit]
+Description=Telegram weekly planner bot
+After=network-online.target
+Wants=network-online.target
+# Stop retrying after 5 failed starts in 10 minutes (for example, a wrong BOT_TOKEN).
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+Type=simple
+# bot.py keeps everything in ./data, so this must be the repo folder.
+WorkingDirectory=%h/telegram-planner
+EnvironmentFile=%h/.config/telegram-planner/env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=%h/telegram-planner/.venv/bin/python bot.py
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target
