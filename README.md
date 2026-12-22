@@ -39,15 +39,29 @@ python3 -m venv .venv
 
 ### 5 — Auto-start on boot (Linux)
 
+The service file expects the repo at `~/telegram-planner` with its `.venv` from step 3.
+If yours is elsewhere, edit the three `%h/telegram-planner` paths in `telegram-planner.service`.
+
 ```bash
-# Install the systemd user service
+# Settings live outside the repo, readable only by you (one VAR=value per line, no "export")
+mkdir -p ~/.config/telegram-planner
+install -m 600 /dev/null ~/.config/telegram-planner/env
+echo 'BOT_TOKEN=your_token_here' >> ~/.config/telegram-planner/env
+# Add AI_USERS=..., ANTHROPIC_API_KEY=... and other settings from "Configuration" the same way
+
+# Install and start the systemd user service
+mkdir -p ~/.config/systemd/user
 cp telegram-planner.service ~/.config/systemd/user/
 systemctl --user daemon-reload
-systemctl --user enable telegram-planner
-systemctl --user start telegram-planner
+systemctl --user enable --now telegram-planner
+
+# Keep it running after you log out and start it at boot, not at login
+loginctl enable-linger "$USER"
 ```
 
-Service logs: `journalctl --user -u telegram-planner -f`
+Service logs: `journalctl --user -u telegram-planner -f`.
+It restarts 10 seconds after a crash, and gives up after 5 failed starts in 10 minutes
+(usually a wrong `BOT_TOKEN`; fix it, then `systemctl --user restart telegram-planner`).
 
 ---
 
@@ -282,15 +296,10 @@ Nice-to-have features for later consideration.
 The bot must be running for users to interact with it. Options:
 
 **systemd (recommended for Linux laptops/desktops)**
-```bash
-systemctl --user enable telegram-planner
-systemctl --user start telegram-planner
-```
-Auto-starts on login and restarts on crash.
+Follow Quick Setup step 5. With `loginctl enable-linger` it starts at boot,
+keeps running after you log out, and restarts on crash.
 
 **Oracle Cloud Free Tier (always-on, free)**
-Provision an Always Free Ampere A1 VM, copy files via `scp`, install
-dependencies, and set up a systemd system service. The bot then runs 24/7
+Provision an Always Free Ampere A1 VM, clone the repo to `~/telegram-planner`,
+then follow Quick Setup steps 3 and 5 on the VM. The bot then runs 24/7
 independent of your laptop.
-
-See setup steps in conversation history or Oracle Cloud docs.
