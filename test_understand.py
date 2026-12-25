@@ -1,5 +1,7 @@
 from datetime import date
 
+import pytest
+
 import understand as u
 import voice
 
@@ -141,3 +143,60 @@ def test_clean_ai_actions_drops_bad_values():
         {"type": "complete", "numbers": [1]},
         {"type": "add_task", "title": "Dentist", "when": {"day": "2026-12-18"}},
     ]
+
+
+def _one(text):
+    acts = u.local_actions(text, TODAY, voice.split_tasks)
+    assert len(acts) == 1, acts
+    return acts[0]
+
+
+def _event(title, day, start, end):
+    when = {"day": day, "time": start} if day else {"time": start}
+    return {"type": "add_event", "title": title, "when": when, "end_time": end}
+
+
+@pytest.mark.parametrize("said, title, day, start, end", [
+    ("Dentist on Friday from 2 to 3", "Dentist", "2026-12-18", "14:00", "15:00"),          # README, /faq voice
+    ("Dentist on Friday from two to three.", "Dentist", "2026-12-18", "14:00", "15:00"),
+    ("Dentist on Friday, from 2 to 3", "Dentist", "2026-12-18", "14:00", "15:00"),
+    ("Dentist Friday 2-3pm", "Dentist", "2026-12-18", "14:00", "15:00"),
+    ("Dentist Friday 2 – 3:30 p.m.", "Dentist", "2026-12-18", "14:00", "15:30"),
+    ("Meet Sam from 2 to 3 on Friday at the library", "Meet Sam at the library", "2026-12-18", "14:00", "15:00"),
+    ("Workshop tomorrow from 9 to 5", "Workshop", "2026-12-15", "09:00", "17:00"),
+    ("Lunch with Mum tomorrow from 11 to 1", "Lunch with Mum", "2026-12-15", "11:00", "13:00"),
+    ("Lunch with Mum tomorrow from noon to 2", "Lunch with Mum", "2026-12-15", "12:00", "14:00"),
+    ("Training tomorrow 11 to 1pm", "Training", "2026-12-15", "11:00", "13:00"),
+    ("Cinema tonight from 8 to 10", "Cinema", "2026-12-14", "20:00", "22:00"),
+    ("Swim tomorrow morning from 6 to 7", "Swim", "2026-12-15", "06:00", "07:00"),
+    ("Swim tomorrow 07:00 to 08:00", "Swim", "2026-12-15", "07:00", "08:00"),
+    ("Team call 14:00-15:30", "Team call", None, "14:00", "15:30"),
+    ("Dentist on Friday from 2 until 3", "Dentist", "2026-12-18", "14:00", "15:00"),
+])
+def test_start_and_end_time_make_an_appointment(said, title, day, start, end):
+    assert _one(said) == _event(title, day, start, end)
+
+
+def test_appointment_next_to_a_task():
+    assert u.local_actions("Dentist on Friday from 2 to 3 and buy milk", TODAY, voice.split_tasks) == [
+        _event("Dentist", "2026-12-18", "14:00", "15:00"), {"type": "add_task", "title": "Buy milk"}]
+    # "meeting" also answers "what kind of task?", but here it names the appointment
+    assert u.local_actions("Buy milk, meeting Friday 2-3pm", TODAY, voice.split_tasks) == [
+        {"type": "add_task", "title": "Buy milk"}, _event("Meeting", "2026-12-18", "14:00", "15:00")]
+    assert _one("Dentist on Friday, it's from 2 to 3") == _event("Dentist", "2026-12-18", "14:00", "15:00")
+
+
+@pytest.mark.parametrize("said", [
+    "Cut screen time from 3 to 2 hours",
+    "Raise the price from 5 to 10",                      # no day: these may not be times
+    "Look at flats from 2 to 3 bedrooms on Friday",
+    "Read 10 to 15 pages tomorrow",
+    "Work Monday to Friday from 9 to 5",                 # several days: one appointment would be wrong
+    "Football every Friday from 7 to 9",
+    "Finish the report by Friday 2pm to 3pm",
+    "Gym on Friday, read a book from 2 to 3",            # Friday belongs to the gym
+    "Party on Friday from 5 to 12",
+    "Night shift tomorrow 11pm to 1am",                  # ends the next day: /event can't hold it
+])
+def test_other_ranges_stay_tasks(said):
+    assert all(a["type"] == "add_task" for a in u.local_actions(said, TODAY, voice.split_tasks))
