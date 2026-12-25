@@ -437,6 +437,58 @@ def test_switching_on_off_and_lead_time(env):
     assert env.tick("17:44") == [] and len(env.tick("17:45")) == 1
 
 
+# ── the one-time offer after a plan ──────────────────────────────────────────
+
+def plan_a_task(env, text="buy milk"):
+    """Say a task, then "just plan it". Returns everything the bot said."""
+    return env.press(text) + env.press("just plan it")
+
+
+def offers(sent):
+    return [m for m in sent if m.text == bot.NUDGE_OFFER_TEXT]
+
+
+@pytest.fixture
+def undecided(env, monkeypatch):
+    monkeypatch.setattr(bot, "AI_USERS", set())
+    env.setting(briefs_on=False)
+    return env
+
+
+def test_first_plan_offers_nudges_and_yes_turns_them_on(undecided):
+    env = undecided
+    sent = plan_a_task(env)
+    assert "Planned" in sent[-2].text and offers(sent) == [sent[-1]]
+    env.day(SIDE)
+    assert env.tick("17:55") == []              # asking is not switching on
+    assert "on, 5 min before" in env.tap(button(sent[-1].kb, "Yes")).text
+    assert len(env.tick("17:56")) == 1
+
+
+def test_no_thanks_keeps_nudges_off(undecided):
+    env = undecided
+    env.tap(button(plan_a_task(env)[-1].kb, "No"))
+    env.day(SIDE)
+    assert env.tick("17:55") == [] and bot.load_life(UID)["nudges_on"] is False
+
+
+def test_offer_comes_once_even_if_ignored(undecided):
+    assert len(offers(plan_a_task(undecided))) == 1
+    assert offers(plan_a_task(undecided, "call the bank")) == []
+
+
+def test_offer_also_follows_a_first_appointment(undecided):
+    action = {"type": "add_event", "title": "Dentist", "when": {"day": "2026-12-18", "time": "14:00"}, "end_time": "15:00"}
+    asyncio.run(bot.run_actions(undecided.upd, undecided.ctx, [action], "dentist"))
+    assert len(offers(undecided.sent)) == 1
+
+
+@pytest.mark.parametrize("chosen", [{"briefs_on": True}, {"nudges_on": True}, {"nudges_on": False}])
+def test_no_offer_if_already_on_or_already_chosen(undecided, chosen):
+    undecided.setting(**chosen)
+    assert offers(plan_a_task(undecided)) == []
+
+
 @pytest.mark.parametrize("bad", ["0", "61", "soon", "-5"])
 def test_bad_lead_time_changes_nothing(env, bad):
     assert "⚠️" in nudges_cmd(env, bad).text

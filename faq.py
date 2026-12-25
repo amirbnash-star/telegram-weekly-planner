@@ -143,7 +143,7 @@ Send /briefs on its own to see your current times."""),
 
 /nudges — on, off and how early, with buttons
 <code>/nudges on</code> · <code>/nudges off</code> · <code>/nudges 10</code>
-Until you choose, nudges follow your briefs: on if /briefs is on.
+After your first plan I ask once if you want them. Until you choose, nudges follow your briefs: on if /briefs is on.
 Blocks you already marked stay quiet. So do work-list tasks, as they have no set time.
 
 <b>Buttons under the message box</b>

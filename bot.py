@@ -1600,6 +1600,7 @@ async def finish_followups(user_id, context, note=None):
         "\n\n<i>/today for today · /plan for the week · to change one, say e.g. “move 2 to Friday” "
         "(numbers are in /list)</i>",
         parse_mode="HTML")
+    await offer_nudges(user_id, context)
 
 
 async def answer_followup(user_id, context, text, field_answer=None):
@@ -1738,6 +1739,7 @@ async def run_actions(update, context, actions, text):
     elif replan:
         make_plan(user_id)
         await msg.reply_text("🗓️ Plan updated — /today or /plan to see it.")
+        await offer_nudges(user_id, context)
     if not (lines or done_nums or del_nums or any(a["type"] in ("command", "question", "journal") for a in actions)):
         await msg.reply_text("🤷 I didn't catch a task or a command in that. Try again, or /faq voice "
                              "for what you can say.")
@@ -2549,6 +2551,26 @@ def nudge_settings_keyboard(lf):
         [InlineKeyboardButton(toggle[0], callback_data=f"ng:set:{toggle[1]}")],
         [InlineKeyboardButton(f"{n} min", callback_data=f"ng:set:{n}") for n in (2, 5, 10, 15)],
     ])
+
+
+NUDGE_OFFER_TEXT = (
+    "⏰ <b>Want a reminder just before each block?</b>\n"
+    "It comes a few minutes early. Tap ▶️ Start on it and I give you one tiny first step. "
+    "Change it any time with /nudges."
+)
+
+
+async def offer_nudges(user_id, context):
+    """Ask once, after a plan, if they'd like nudges. Nothing is sent until they say yes."""
+    lf = load_life(user_id)
+    if nudges.enabled(lf) or lf.get("nudges_on") is not None or lf.get("nudges_offered"):
+        return
+    await context.bot.send_message(chat_id=user_id, text=NUDGE_OFFER_TEXT, parse_mode="HTML",
+                                   reply_markup=InlineKeyboardMarkup([[
+                                       InlineKeyboardButton("🔔 Yes, remind me", callback_data="ng:set:on"),
+                                       InlineKeyboardButton("No thanks", callback_data="ng:set:off")]]))
+    lf["nudges_offered"] = True
+    save_life(user_id, lf)
 
 
 async def cmd_nudges(update: Update, context: ContextTypes.DEFAULT_TYPE):

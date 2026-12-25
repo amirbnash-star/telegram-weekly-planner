@@ -138,8 +138,9 @@ A few minutes before every timed block in today's plan you get a short reminder:
 - **❌ Skip** marks the block skipped, as in `/today`. ↩️ Undo takes it back.
 
 `/nudges` shows the switches; `/nudges on`, `/nudges off` and `/nudges 10` (1–60 minutes, default 5) work too.
-Until you choose, nudges follow your briefs: on if `/briefs` is on, otherwise off. Marked blocks get no nudge. The
-tasks on a work list have no set time, so only the work block itself gets one.
+After your first plan the bot asks once if you want them. Until you choose, nudges follow your briefs: on if `/briefs`
+is on, otherwise off. Marked blocks get no nudge. The tasks on a work list have no set time, so only the work block
+itself gets one.
 
 One job checks the saved plan every 30 seconds, so nudges survive a restart and follow a re-plan. If the bot was off
 when a nudge was due, it still arrives as long as the block hasn't begun.
