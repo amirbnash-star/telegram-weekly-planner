@@ -340,6 +340,71 @@ def _soft_norm(text):
     return t
 
 
+# "from 2 to 3", "2-3pm", "14:00 to 15:30": a start and an end time
+_CLOCK = r"(\d{1,2})(?:[:.](\d{2}))?(?!\d)\s*(am|pm)?\b"
+_RANGE_RE = re.compile(r"(?<![\w:.-])(from\s+)?" + _CLOCK + r"\s*(?:to|till?|until|-|–|—)\s*" + _CLOCK +
+                       r"(?!\s*(?:hours?|hrs?|h|minutes?|mins?|days?|weeks?)\b)", re.IGNORECASE)
+_AFTER_RANGE = re.compile(r"\s*(?:$|[,.;!?]|(?:on|at|in|with|this|next|coming|today|tonight|tomorrow|" + _DAY_RE +
+                          r")\b)", re.IGNORECASE)
+_REPEATS_RE = re.compile(r"\b(?:every|each|daily|weekdays|weekends)\b")
+
+
+def _clock_options(h, m, ampm):
+    """Every time of day (in minutes) that '2', '2pm' or '14:00' can mean."""
+    hour, mins = int(h), int(m or 0)
+    if mins > 59 or hour > (12 if ampm else 23) or (ampm and hour == 0):
+        return []
+    if ampm:
+        return [(hour % 12 + (12 if ampm.lower() == "pm" else 0)) * 60 + mins]
+    if hour == 12 or hour > 12 or h.startswith("0"):
+        return [hour * 60 + mins]
+    return [hour * 60 + mins, (hour + 12) * 60 + mins]
+
+
+def _only_a_time(rest, today):
+    """True if nothing names the appointment once its times are gone: "it's on Friday", but not "meeting Friday"."""
+    title = extract_task(rest, today)[0].strip().lower()
+    return len(title) < 3 or title in ("it's", "its", "it is", "that's", "this is")
+
+
+def parse_range(text, today, day=None):
+    """A start and end time on one day: (start HH:MM, end HH:MM, text without them), or None.
+
+    Bare numbers ("from 2 to 3") only count with "from" and a day: "raise the price from 5 to 10" is
+    not a time. `day` is the day of the task before, used if this is only a time ("Dentist on Friday, from 2 to 3").
+    """
+    t = re.sub(r"\b(?:noon|midday)\b", "12:00", _soft_norm(text), flags=re.IGNORECASE)
+    m = _RANGE_RE.search(t)
+    if not m:
+        return None
+    from_, h1, m1, ap1, h2, m2, ap2 = m.groups()
+    rest = t[:m.start()] + " " + t[m.end():]
+    plain = norm(rest)
+    if _REPEATS_RE.search(plain) or len(re.findall(r"\b(?:today|tonight|tomorrow|" + _DAY_RE + r")\b", plain)) > 1:
+        return None                                  # several days: one appointment would be wrong
+    when = parse_when(rest, today)
+    if "deadline" in when and "day" not in when:
+        return None                                  # "by Friday" isn't the day of the appointment
+    if not (ap1 or ap2 or ":" in m.group(0)):
+        if not (from_ and (when.get("day") or (day and _only_a_time(rest, today))) and _AFTER_RANGE.match(t[m.end():])):
+            return None
+
+    starts, ends = _clock_options(h1, m1, ap1), _clock_options(h2, m2, ap2)
+    if len(starts) == 2:
+        if when.get("part") == "morning" and starts[0] >= 5 * 60:
+            starts = starts[:1]
+        elif when.get("part") in ("afternoon", "evening"):
+            starts = starts[1:]
+        elif len(ends) == 1 and (ap2 or int(h2) != 12):   # "11 to 1pm", "2 to 3pm": the closest start before the end
+            starts = [s for s in starts if s < ends[0]][-1:]
+        else:                                        # same guess as "at 3"
+            starts = starts[1:] if 1 <= int(h1) <= 7 else starts[:1]
+    ends = [e for e in ends if starts and e > starts[0]]
+    if not ends:
+        return None                                  # also "11pm to 1am": an event can't cross midnight
+    return (*(f"{x // 60:02d}:{x % 60:02d}" for x in (starts[0], ends[0])), re.sub(r"\s+", " ", rest).strip(" ,.-"))
+
+
 def extract_task(piece, today):
     """('Call the bank tomorrow at 10, urgent') → title 'Call the bank' + the details found."""
     details = parse_answer(piece, None, today)
@@ -360,10 +425,24 @@ def local_actions(text, today, split_fn):
     """Fallback without Claude: split into tasks and read details from each piece.
 
     A piece that is only details ("it's urgent", "tomorrow at 10") is merged
-    into the task before it.
+    into the task before it. A piece with a start and an end time is an appointment.
     """
     actions = []
     for piece in split_fn(text):
+        last = actions[-1] if actions else {}
+        if found := parse_range(piece, today, day=last.get("when", {}).get("day")):
+            start, end, rest = found
+            title, details = extract_task(rest, today)
+            when = {k: v for k, v in details.get("when", {}).items() if k == "day"}
+            if last.get("type") == "add_task" and _only_a_time(rest, today):   # "Dentist on Friday, from 2 to 3"
+                when = {k: v for k, v in last.get("when", {}).items() if k == "day"} | when
+                actions[-1] = {"type": "add_event", "title": last["title"],
+                               "when": {**when, "time": start}, "end_time": end}
+                continue
+            if len(title) >= 3:
+                actions.append({"type": "add_event", "title": title[0].upper() + title[1:],
+                                "when": {**when, "time": start}, "end_time": end})
+                continue
         if actions and looks_like_answer(piece):         # "it's personal", "about an hour"
             details = parse_answer(piece, "category", today)
             title = ""

@@ -935,3 +935,15 @@ def test_whole_app_presses_nudges_and_keyboard(env, monkeypatch):
             assert "👣" in texts("editMessageText")[0]
     asyncio.run(go())
     assert bot.load_tasks(UID) == [] and env.items()[0]["started"] == "17:55"
+
+
+def test_appointment_without_claude_is_pinned_in_the_plan(env, monkeypatch):
+    """The README and /faq voice example, for someone who isn't in AI_USERS."""
+    monkeypatch.setattr(bot, "AI_USERS", set())
+    asyncio.run(bot.process_input(env.upd, env.ctx, "Dentist on Friday from 2 to 3"))
+    (event,) = bot.load_events(UID)
+    assert (event["title"], event["start"], event["end"]) == ("Dentist", "14:00", "15:00")
+    assert bot.load_tasks(UID) == []
+    assert any("Dentist" in m.text and "14:00–15:00" in m.text for m in env.sent)
+    items = bot.load_days(UID)[event["date"]]["items"]
+    assert [(i["start"], i["end"]) for i in items if "Dentist" in i["title"]] == [("14:00", "15:00")]
