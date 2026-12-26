@@ -947,3 +947,18 @@ def test_appointment_without_claude_is_pinned_in_the_plan(env, monkeypatch):
     assert any("Dentist" in m.text and "14:00–15:00" in m.text for m in env.sent)
     items = bot.load_days(UID)[event["date"]]["items"]
     assert [(i["start"], i["end"]) for i in items if "Dentist" in i["title"]] == [("14:00", "15:00")]
+
+
+def test_calendar_date_without_claude_lands_on_that_date(env, monkeypatch):
+    """It used to drop "5 January" and plan the appointment today or tomorrow at 3."""
+    monkeypatch.setattr(bot, "AI_USERS", set())
+    target = bot.now_local().date() + timedelta(days=60)
+    said = f"{target.day} {target:%B}"
+    asyncio.run(bot.process_input(env.upd, env.ctx, f"Passport photo on {said} at 3pm"))
+    (task,) = bot.load_tasks(UID)
+    assert (task["title"], task["day"], task["time"]) == ("Passport photo", target.isoformat(), "15:00")
+    asyncio.run(bot.process_input(env.upd, env.ctx, "just plan it"))
+    assert not any("Passport" in i["title"] for d in bot.load_days(UID).values() for i in d["items"])
+    plan = bot.make_plan(UID, target)                    # when that week is planned
+    assert [(i["start"], i["title"]) for i in plan["days"][0]["items"] if i.get("task_id") == task["id"]] == [
+        ("15:00", "Passport photo")]

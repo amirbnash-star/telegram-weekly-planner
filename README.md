@@ -94,6 +94,8 @@ Hold the mic and talk. Typing works the same way.
   question; “just plan it” stops the questions. Then the week is re-planned and the bot says where each task went.
   Tap ↩️ Undo if it got something wrong.
 - **Appointments:** “Dentist on Friday from 2 to 3” is pinned in the plan.
+- **Dates:** “Passport photo on 5 January at 3”, “tax return by January 31”. Name the month: “5/1” isn't understood
+  without Claude.
 - **Finish, remove, change:** “done 2 and 5”, “I called the bank”, “delete 3” (confirm with “yes”),
   “make 3 high priority”, “move 4 to Friday”, “task 2 takes two hours”.
 - **Look:** “show my list”, “what's on today”, “what now”, “plan my week”, “plan next week”, “weekly review”.

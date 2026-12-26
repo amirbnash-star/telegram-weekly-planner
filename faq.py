@@ -16,6 +16,7 @@ Several at once works: “low, half an hour, any time”.
 When the questions are done I re-plan your week and tell you where each task went.
 
 <b>Appointments</b>  “Dentist on Friday from 2 to 3” → pinned in your plan.
+<b>Dates</b>  “Passport photo on 5 January at 3”, “tax return by January 31” → on that date, even months ahead.
 
 <b>Finish or remove</b>
 “done 2 and 5” · “I called the bank” · “delete 3”
@@ -47,7 +48,7 @@ Then I ask only what you didn't say (answer by voice, typing or a button):
    💼 Deep · 📋 Review · 🗂️ Planning · 📞 Calls · 📧 Admin → your <b>work list</b> during work hours
    🏠 Personal → its own slot after work or at the weekend
    🛠 Side project → attached to your side-project time
-4. <b>When</b> — a day, a day and time (“Friday at 3”), a part of the day, or “any time”
+4. <b>When</b> — a day, a day and time (“Friday at 3”), a date (“5 January”), a part of the day, or “any time”
 
 Then the week is re-planned and I tell you where each task went.
 More things to say: <b>🎙️ Just talk</b>.
