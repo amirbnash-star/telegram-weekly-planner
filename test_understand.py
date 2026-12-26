@@ -200,3 +200,56 @@ def test_appointment_next_to_a_task():
 ])
 def test_other_ranges_stay_tasks(said):
     assert all(a["type"] == "add_task" for a in u.local_actions(said, TODAY, voice.split_tasks))
+
+
+@pytest.mark.parametrize("said, title, when", [
+    ("Dentist on 5 January at 3pm", "Dentist", {"day": "2027-01-05", "time": "15:00"}),
+    ("Dentist on January 5th at 3", "Dentist", {"day": "2027-01-05", "time": "15:00"}),
+    ("Dentist on the 5th of January", "Dentist", {"day": "2027-01-05"}),
+    ("Dentist on Jan. 5 at 10:30", "Dentist", {"day": "2027-01-05", "time": "10:30"}),
+    ("Dentist on January 5th, 2027 at 3pm", "Dentist", {"day": "2027-01-05", "time": "15:00"}),
+    ("Dentist on Tuesday 5 January", "Dentist", {"day": "2027-01-05"}),
+    ("Dentist on Tuesday, January 5th at 3pm", "Dentist", {"day": "2027-01-05", "time": "15:00"}),
+    ("Dentist on Tuesday the 5th of January", "Dentist", {"day": "2027-01-05"}),
+    ("Exam on the 12th of March", "Exam", {"day": "2027-03-12"}),            # was 12 January's "the 12th"
+    ("Party on 20 December in the evening", "Party", {"day": "2026-12-20", "part": "evening"}),
+    ("Picnic on 5 May", "Picnic", {"day": "2027-05-05"}),
+    ("Party on 14 December", "Party", {"day": "2026-12-14"}),                # today
+    ("Party on 13 December", "Party", {"day": "2027-12-13"}),                # already gone: next year's
+    ("Leap party on 29 February", "Leap party", {"day": "2028-02-29"}),
+    ("Submit tax return before January 31", "Submit tax return", {"deadline": "2027-01-31"}),
+    ("Send the invoice by Friday 8 January", "Send the invoice", {"deadline": "2027-01-08"}),
+    ("Pay rent on the 1st", "Pay rent", {"day": "2027-01-01"}),
+])
+def test_calendar_dates(said, title, when):
+    assert _one(said) == {"type": "add_task", "title": title, "when": when}
+
+
+def test_calendar_date_with_start_and_end_time():
+    assert _one("Dentist on 5 January from 2 to 3") == _event("Dentist", "2027-01-05", "14:00", "15:00")
+    assert _one("Dentist from 2 to 3 on January 5th") == _event("Dentist", "2027-01-05", "14:00", "15:00")
+
+
+@pytest.mark.parametrize("said", [
+    "Holiday from 5 to 12 January",                      # several days: ask, don't pick one
+    "Holiday 5–12 January",
+    "Holiday from 5 January to 12 January",
+    "Holiday from the 5th to the 12th of March",
+    "Conference January 5-7",
+    "Dentist on 31 February at 3pm",                     # no such day
+    "Dentist on 31 February 2-3pm",
+    "Plan budget for January 2027",
+    "Practise the march 5 times",
+    "Tell Sam 2 may be late",
+])
+def test_no_single_calendar_date(said):
+    assert _one(said) == {"type": "add_task", "title": said}
+
+
+def test_calendar_date_as_an_answer_or_a_move():
+    for said in ("5 January", "on January 5th", "the 5th of January", "the 5th"):
+        assert u.looks_like_answer(said), said
+        assert u.parse_answer(said, "when", TODAY) == {"when": {"day": "2027-01-05"}}, said
+    assert not u.looks_like_answer("read the 2nd chapter")
+    assert u.parse_update("move 4 to 5 January", TODAY) == (4, {"when": {"day": "2027-01-05"}})
+    assert u.parse_update("move 4 to January 5th at 3pm", TODAY) == (4, {"when": {"day": "2027-01-05", "time": "15:00"}})

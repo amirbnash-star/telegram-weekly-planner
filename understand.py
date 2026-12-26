@@ -26,7 +26,7 @@ _DAY_RE = r"(monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tues?|
 
 def norm(text):
     """Lower case, digits for small number words, punctuation reduced to spaces."""
-    t = text.lower().replace("’", "'")
+    t = re.sub(r"[–—]", "-", text.lower().replace("’", "'"))
     t = re.sub(r"\b(a|p)\.m\.?", r"\1m", t)           # Whisper writes "3 p.m."
     t = re.sub(r"[^\w:'.\- ]+", " ", t)
     t = re.sub(r"(?<!\d)\.|\.(?!\d)", " ", t)         # keep 1.5 and 10.30, drop full stops
@@ -123,6 +123,45 @@ def _next_weekday(today, wd, this=False):
     return today + timedelta(days=delta)
 
 
+_MONTHS = {m: n for n, m in enumerate("jan feb mar apr may jun jul aug sep oct nov dec".split(), 1)}
+_MONTH = (r"(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|"
+          r"oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b\.?")
+_NTH = r"(\d{1,2})(?:st|nd|rd|th)?\b"
+# "5 January", "Tuesday the 5th of Jan", "January 5th 2027", with "on" or "by" in front.
+# Not "2 may be late", "march 5 times" or "January 5-7".
+_DATE_RE = re.compile(
+    r"\b(?:(by|before|due(?: on| by)?|until|no later than)\s+|on\s+)?(?:(?:next |this )?" + _DAY_RE + r"\s+)?(?:the\s+)?(?:"
+    + _NTH + r"\s+(?:of\s+)?" + _MONTH + r"(?!\s+(?:be|not|have|need|want)\b)|"
+    + _MONTH + r"\s*(?:the\s+)?" + _NTH +
+    r"(?!\s*(?:-|to\b|till?\b|until\b)\s*(?:the\s+)?\d|[:.]\d|\s*(?:am|pm|times|minutes?|mins?|hours?|hrs?|days?|weeks?)\b)"
+    r")(?:\s+(20\d\d)\b)?", re.IGNORECASE)
+_RANGE_BEFORE = re.compile(r"\d(?:st|nd|rd|th)?\s*(?:-|–|—|to|till?|until)\s*$", re.IGNORECASE)
+
+
+def find_date(t, today):
+    """The one calendar date in t: (start, end, date, is it a deadline). None if there is none.
+
+    The date itself is None if it can't be one day: "5 to 12 January", two dates, 31 February.
+    """
+    found = list(_DATE_RE.finditer(t))
+    if not found:
+        return None
+    m = found[0]
+    by, _day, d1, month1, month2, d2, year = m.groups()
+    day = None
+    if len(found) == 1 and not _RANGE_BEFORE.search(t[:m.start()]):
+        month = _MONTHS[(month1 or month2)[:3].lower()]
+        for y in [int(year)] if year else range(today.year, today.year + 9):   # 9: the next 29 February
+            try:
+                d = today.replace(year=y, month=month, day=int(d1 or d2))
+            except ValueError:
+                continue
+            if d >= today:
+                day = d
+                break
+    return m.start(), m.end(), day, bool(by)
+
+
 def _hour(h, m, ampm):
     h, m = int(h), int(m or 0)
     if ampm == "pm" and h < 12:
@@ -148,6 +187,17 @@ def parse_when(text, today):
                  r"up to you|don't mind|flexible|any day)\b", t):
         out["any"] = True
 
+    day = None
+    if found := find_date(t, today):         # "5 January", "by January 31"
+        start, end, date, is_deadline = found
+        if not date:
+            return out                       # guessing would put it on the wrong day
+        t = t[:start] + " " + t[end:]
+        if is_deadline:
+            out["deadline"] = date.isoformat()
+        else:
+            day = date
+
     # deadline: "by friday", "before the 20th", "due tomorrow"
     dm = re.search(r"\b(?:by|before|due|until|no later than)\s+(?:the end of\s+)?(?:next\s+|this\s+)?"
                    r"(tomorrow|today|tonight|" + _DAY_RE + r"|the \d{1,2}(?:st|nd|rd|th)?|"
@@ -156,8 +206,9 @@ def parse_when(text, today):
         out["deadline"] = _day_word(dm.group(1), today, this=True).isoformat()
         t = t[:dm.start()] + " " + t[dm.end():]
 
-    day = None
-    if re.search(r"\bday after tomorrow\b", t):
+    if day:
+        pass
+    elif re.search(r"\bday after tomorrow\b", t):
         day = today + timedelta(days=2)
     elif re.search(r"\btomorrow\b", t):
         day = today + timedelta(days=1)
@@ -327,8 +378,15 @@ _DETAIL_RES = [
     r"\s*(?:in the |this )?(?:morning|afternoon|evening)\b",
     r"\s*(?:at |around |about )?(?:\d{1,2}(?:[:.]\d{2})?\s*(?:am|pm)|\d{1,2}:\d{2}|noon|midday|half past \d{1,2})\b",
     r"\s*\bat \d{1,2}(?: o'?clock)?\b",
+    r"\s*\bon the \d{1,2}(?:st|nd|rd|th)\b",
     r"\s*\bafter work\b",
 ]
+
+
+def _cut_date(t, today):
+    """t without its calendar date, if it has a usable one."""
+    found = find_date(t, today)
+    return t[:found[0]] + " " + t[found[1]:] if found and found[2] else t
 
 
 def _soft_norm(text):
@@ -382,6 +440,8 @@ def parse_range(text, today, day=None):
     plain = norm(rest)
     if _REPEATS_RE.search(plain) or len(re.findall(r"\b(?:today|tonight|tomorrow|" + _DAY_RE + r")\b", plain)) > 1:
         return None                                  # several days: one appointment would be wrong
+    if (date := find_date(rest, today)) and not date[2]:
+        return None                                  # "31 February": without a day it would land on today
     when = parse_when(rest, today)
     if "deadline" in when and "day" not in when:
         return None                                  # "by Friday" isn't the day of the appointment
@@ -413,7 +473,7 @@ def extract_task(piece, today):
         details["category"] = c
     title = piece
     if details:
-        title = _soft_norm(piece)
+        title = _cut_date(_soft_norm(piece), today)
         for rx in _DETAIL_RES:
             title = re.sub(rx, " ", title, flags=re.IGNORECASE)
         title = re.sub(r"\s+", " ", title).strip(" ,.-")
@@ -427,6 +487,8 @@ def local_actions(text, today, split_fn):
     A piece that is only details ("it's urgent", "tomorrow at 10") is merged
     into the task before it. A piece with a start and an end time is an appointment.
     """
+    text = re.sub(r"\b" + _MONTH + r"(?=\s*\d)", lambda m: m.group(0).rstrip("."), text, flags=re.IGNORECASE)  # "Jan. 5"
+    text = re.sub(r"\b(" + _MONTH + r"\s+" + _NTH + r"),(?=\s*20\d\d\b)", r"\1", text, flags=re.IGNORECASE)  # "January 5th, 2027"
     actions = []
     for piece in split_fn(text):
         last = actions[-1] if actions else {}
@@ -541,8 +603,8 @@ lunch noon midday early late later first thing hmm erm well right
 
 def looks_like_answer(text):
     """True if nothing is left after removing dates, times, lengths and answer words."""
-    t = _soft_norm(text).lower()
-    for rx in _DETAIL_RES:
+    t = _DATE_RE.sub(" ", _soft_norm(text).lower())
+    for rx in [*_DETAIL_RES, r"\bthe \d{1,2}(?:st|nd|rd|th)\b"]:
         t = re.sub(rx, " ", t, flags=re.IGNORECASE)
     words = [w for w in re.findall(r"[a-z']+|\d+", t) if w not in _ANSWER_WORDS and w not in _DAYS]
     return not words
